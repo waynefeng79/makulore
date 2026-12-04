@@ -1,0 +1,441 @@
+"""Thin MCP stdio server wrapping Makulore client primitives."""
+
+from __future__ import annotations
+
+import atexit
+import functools
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+try:
+    from mcp.server.mcpserver import MCPServer
+    from mcp.server.mcpserver.exceptions import ToolError
+except ImportError:  # pragma: no cover - mcp v1 fallback
+    from mcp.server.fastmcp import FastMCP as MCPServer
+    from mcp.server.fastmcp.exceptions import ToolError
+
+from makulore.client.api_client import MakuloreClient
+from makulore.client.chunker import DEFAULT_MAX_CHUNK_CHARS, read_staged_chunks
+from makulore.client.decision_model import prepare_and_maybe_retrieve_ask
+from makulore.client.ingest import build_plan_from_template, commit_plan, prepare_ingestion
+from makulore.config import ClientConfig
+from makulore.models import (
+    AskFeedback,
+    AskTraceUpdate,
+    FolderUpsert,
+    IngestionPlan,
+    ReingestMode,
+    TitleCreate,
+    TitleStatus,
+    TitleUpdate,
+)
+
+mcp = MCPServer("makulore")
+
+_CLIENT_LOCK = threading.RLock()
+_SHARED_CLIENT: MakuloreClient | None = None
+_SHARED_CLIENT_KEY: tuple[str, str, str] | None = None
+
+
+def get_client() -> MakuloreClient:
+    global _SHARED_CLIENT, _SHARED_CLIENT_KEY
+    cfg = ClientConfig.load()
+    key = (cfg.server_url, cfg.token, cfg.user_name)
+    with _CLIENT_LOCK:
+        if _SHARED_CLIENT is None or _SHARED_CLIENT_KEY != key:
+            if _SHARED_CLIENT is not None:
+                _SHARED_CLIENT.close()
+            _SHARED_CLIENT = MakuloreClient.from_config(cfg)
+            _SHARED_CLIENT_KEY = key
+        return _SHARED_CLIENT
+
+
+def _close_shared_client() -> None:
+    global _SHARED_CLIENT, _SHARED_CLIENT_KEY
+    with _CLIENT_LOCK:
+        if _SHARED_CLIENT is not None:
+            _SHARED_CLIENT.close()
+            _SHARED_CLIENT = None
+            _SHARED_CLIENT_KEY = None
+
+
+atexit.register(_close_shared_client)
+
+
+@contextmanager
+def _tool_client() -> Iterator[MakuloreClient]:
+    _CLIENT_LOCK.acquire()
+    release_lock = True
+    try:
+        client = get_client()
+        if client is _SHARED_CLIENT:
+            yield client
+            return
+        _CLIENT_LOCK.release()
+        release_lock = False
+        with client:
+            yield client
+    finally:
+        if release_lock:
+            _CLIENT_LOCK.release()
+
+
+def _mcp_error_boundary[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
+    @functools.wraps(fn)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        try:
+            return fn(*args, **kwargs)
+        except ToolError:
+            raise
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise ToolError(str(exc)) from exc
+
+    return wrapper
+
+
+@mcp.tool()
+@_mcp_error_boundary
+def prepare_ingestion_tool(
+    target: str,
+    url: str | None = None,
+    title: str | None = None,
+    provider: str | None = None,
+    extract_attachments: bool = True,
+    prefetched_content: str | None = None,
+    out_dir: str | None = None,
+    max_chunk_chars: int = DEFAULT_MAX_CHUNK_CHARS,
+    use_decision_model: bool | None = None,
+) -> dict[str, Any]:
+    """Parse and structure-chunk a local file, Outlook email ('outlook'), clipboard ('clipboard'), raw text ('-' + prefetched_content), or URL; check duplicates and return the full Heading catalog (or pre-triaged extraction_context when a decision model is enabled)."""
+    if target == "-" and prefetched_content is None:
+        raise ValueError("prefetched_content is required when target is '-' in MCP mode")
+    explicit_out = Path(out_dir).expanduser() if (out_dir and out_dir.strip()) else None
+    with _tool_client() as client:
+        prep = prepare_ingestion(
+            client,
+            target,
+            url=url,
+            title=title,
+            provider=provider,
+            extract_attachments=extract_attachments,
+            stdin_content=prefetched_content,
+            out_dir=explicit_out,
+            max_chunk_chars=max_chunk_chars,
+            use_decision_model=use_decision_model,
+        )
+        return prep.to_compact_dict()
+
+
+@mcp.tool()
+@_mcp_error_boundary
+def get_ingestion_chunks(
+    staging_dir: str,
+    chunk_ids: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Read staged source chunks from staging_dir on demand (all chunks if chunk_ids is omitted)."""
+    chunks = read_staged_chunks(Path(staging_dir), chunk_ids=chunk_ids)
+    return [c.model_dump(exclude={"chunk_path"}) for c in chunks]
+
+
+@mcp.tool()
+@_mcp_error_boundary
+def get_headings(
+    heading_ids: list[str] | None = None,
+    title_refs: list[str] | None = None,
+    include_inactive: bool = False,
+) -> list[dict[str, Any]]:
+    """Stage 2 of ingest: fetch Title extraction prompts, heading outline paths, and active records ONLY for the selected heading_ids (subtree-expanded) or title_refs."""
+    with _tool_client() as client:
+        return [
+            ctx.model_dump()
+            for ctx in client.get_headings_context(
+                heading_ids=heading_ids,
+                title_refs=title_refs,
+                include_inactive=include_inactive,
+            )
+        ]
+
+
+@mcp.tool()
+@_mcp_error_boundary
+def list_titles(include_archived: bool = False) -> list[dict[str, Any]]:
+    """List the compact catalog of Titles (id, folder_path, slug, full_path, name, description, record_count, status); excludes archived Titles unless include_archived=True."""
+    with _tool_client() as client:
+        return [t.model_dump() for t in client.list_titles(include_archived=include_archived)]
+
+
+@mcp.tool()
+@_mcp_error_boundary
+def get_titles(refs: list[str], include_inactive: bool = False) -> list[dict[str, Any]]:
+    """Batch-fetch Title details (effective_system_prompt, inherited_prompts, system_prompt, nested headings, and records) for matched Title IDs or paths."""
+    with _tool_client() as client:
+        return [
+            t.model_dump()
+            for t in client.get_titles_batch(refs, include_inactive=include_inactive)
+        ]
+
+
+def _resolve_plan_input(
+    *,
+    plan_file_path: str | None = None,
+    plan_json: dict[str, Any] | None = None,
+    plan_template_path: str | None = None,
+    entries: list[dict[str, Any]] | None = None,
+    reingest_mode: ReingestMode | None = None,
+    allow_file_path: bool = False,
+) -> tuple[IngestionPlan | None, Path | None, Path | None]:
+    has_file = bool(allow_file_path and plan_file_path and plan_file_path.strip())
+    has_json = plan_json is not None
+    has_tpl = bool(plan_template_path and plan_template_path.strip())
+    if (int(has_file) + int(has_json) + int(has_tpl)) != 1:
+        if allow_file_path:
+            raise ValueError(
+                "Provide either 'plan_file_path', 'plan_json', or 'plan_template_path' (not multiple or none)."
+            )
+        raise ValueError(
+            "Provide either 'plan_json' or 'plan_template_path', not both or neither."
+        )
+    if has_tpl:
+        if entries is None:
+            raise ValueError(
+                "'entries' is required when using 'plan_template_path'."
+            )
+        tpl_path = Path(plan_template_path)  # type: ignore[arg-type]
+        plan = build_plan_from_template(
+            tpl_path, entries, reingest_mode=reingest_mode
+        )
+        return plan, None, tpl_path.parent
+    if has_json:
+        plan = IngestionPlan.model_validate(plan_json)
+        if reingest_mode is not None:
+            plan.reingest_mode = reingest_mode
+        return plan, None, None
+    return None, Path(plan_file_path), None  # type: ignore[arg-type]
+
+
+@mcp.tool()
+@_mcp_error_boundary
+def validate_ingestion_plan(
+    plan_json: dict[str, Any] | None = None,
+    plan_template_path: str | None = None,
+    entries: list[dict[str, Any]] | None = None,
+    reingest_mode: ReingestMode | None = None,
+) -> dict[str, Any]:
+    """Validate an IngestionPlan (via plan_template_path + entries, or full plan_json) against the server and see EXISTING vs NEW headings."""
+    plan, _, _ = _resolve_plan_input(
+        plan_json=plan_json,
+        plan_template_path=plan_template_path,
+        entries=entries,
+        reingest_mode=reingest_mode,
+        allow_file_path=False,
+    )
+    assert plan is not None
+    with _tool_client() as client:
+        return client.validate_plan(plan).model_dump()
+
+
+@mcp.tool()
+@_mcp_error_boundary
+def commit_ingestion_plan(
+    plan_file_path: str | None = None,
+    force: bool = False,
+    reingest_mode: ReingestMode | None = None,
+    plan_json: dict[str, Any] | None = None,
+    plan_template_path: str | None = None,
+    entries: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Upload sources and atomically commit an approved IngestionPlan (via plan_template_path + entries, inline plan_json, or plan_file_path)."""
+    plan, plan_path, cleanup_dir = _resolve_plan_input(
+        plan_file_path=plan_file_path,
+        plan_json=plan_json,
+        plan_template_path=plan_template_path,
+        entries=entries,
+        reingest_mode=reingest_mode,
+        allow_file_path=True,
+    )
+    with _tool_client() as client:
+        res = commit_plan(
+            client,
+            plan_path,
+            plan=plan,
+            yes=True,
+            force=force,
+            reingest_mode=reingest_mode if plan_path is not None else None,
+            quiet=True,
+            cleanup_dir=cleanup_dir,
+        )
+        if res is None:
+            raise RuntimeError("Ingestion commit did not return a result")
+        return res.model_dump()
+
+
+@mcp.tool()
+@_mcp_error_boundary
+def search_kb(
+    query: str,
+    entity_type: str | None = None,
+    title_id: str | None = None,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    """Full-text search across Makulore Titles, Headings, Records, and Sources; optionally filter by entity_type ('record'|'title'|'heading'|'source') or title_id (Title UUID or 'folder/slug' path)."""
+    with _tool_client() as client:
+        return [
+            h.model_dump()
+            for h in client.search(query, entity_type=entity_type, title_id=title_id, limit=limit)
+        ]
+
+
+@mcp.tool()
+@_mcp_error_boundary
+def get_source(source_uuid: str) -> dict[str, Any]:
+    """Fetch source metadata, parsed preview, child attachments, and active linked records on active Titles."""
+    with _tool_client() as client:
+        return client.get_source(source_uuid).model_dump()
+
+
+@mcp.tool()
+@_mcp_error_boundary
+def create_title(
+    name: str,
+    folder_path: str = "",
+    slug: str = "",
+    description: str = "",
+    system_prompt: str = "",
+) -> dict[str, Any]:
+    """Create a new KB Title (admin permission required in token mode)."""
+    with _tool_client() as client:
+        return client.create_title(
+            TitleCreate(
+                name=name,
+                folder_path=folder_path,
+                slug=slug,
+                description=description,
+                system_prompt=system_prompt,
+            )
+        ).model_dump()
+
+
+@mcp.tool()
+@_mcp_error_boundary
+def update_title(
+    title_id: str,
+    name: str | None = None,
+    folder_path: str | None = None,
+    slug: str | None = None,
+    description: str | None = None,
+    system_prompt: str | None = None,
+    status: TitleStatus | None = None,
+) -> dict[str, Any]:
+    """Update an existing Title's metadata, description, system prompt, or status ('active'/'archived')."""
+    with _tool_client() as client:
+        return client.update_title(
+            title_id,
+            TitleUpdate(
+                name=name,
+                folder_path=folder_path,
+                slug=slug,
+                description=description,
+                system_prompt=system_prompt,
+                status=status,
+            ),
+        ).model_dump()
+
+
+@mcp.tool()
+@_mcp_error_boundary
+def list_folders() -> list[dict[str, Any]]:
+    """List all folders with their shared descriptions, shared system prompts, and title counts."""
+    with _tool_client() as client:
+        return [f.model_dump() for f in client.list_folders()]
+
+
+@mcp.tool()
+@_mcp_error_boundary
+def set_folder_prompt(
+    path: str = "",
+    description: str | None = None,
+    system_prompt: str | None = None,
+) -> dict[str, Any]:
+    """Set or update a folder's shared description and inherited extraction system prompt."""
+    with _tool_client() as client:
+        return client.upsert_folder(
+            FolderUpsert(path=path, description=description, system_prompt=system_prompt)
+        ).model_dump()
+
+
+@mcp.tool()
+@_mcp_error_boundary
+def ask_prepare(
+    question: str,
+    record_hit_quota: int | None = None,
+    record_quota: int | None = None,
+    use_decision_model: bool | None = None,
+) -> dict[str, Any]:
+    """Step 1 of makulore ask: create an ask trace and return the full Heading outline (or auto-retrieved records in one shot when a decision model is enabled)."""
+    with _tool_client() as client:
+        return prepare_and_maybe_retrieve_ask(
+            client,
+            question,
+            record_hit_quota=record_hit_quota,
+            record_quota=record_quota,
+            use_decision_model=use_decision_model,
+        )
+
+
+@mcp.tool()
+@_mcp_error_boundary
+def ask_retrieve(
+    ask_id: str,
+    heading_ids: list[str] | None = None,
+    title_refs: list[str] | None = None,
+    queries: list[str] | None = None,
+    record_quota: int | None = None,
+) -> dict[str, Any]:
+    """Step 2 of makulore ask: fetch compact active records under selected heading_ids (subtree-expanded), title_refs, and/or grounded PRF queries."""
+    with _tool_client() as client:
+        return client.ask_retrieve(
+            ask_id,
+            heading_ids=heading_ids,
+            title_refs=title_refs,
+            queries=queries,
+            record_quota=record_quota,
+        ).to_compact_dict()
+
+
+@mcp.tool()
+@_mcp_error_boundary
+def ask_save_answer(
+    ask_id: str,
+    answer_md: str,
+    cited_record_uuids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Save the final synthesized Markdown answer and cited record UUIDs on an ask trace."""
+    if not answer_md.strip():
+        raise ValueError("answer_md cannot be blank")
+    with _tool_client() as client:
+        return client.update_ask_trace(
+            ask_id,
+            AskTraceUpdate(answer_md=answer_md.strip(), cited_record_uuids=cited_record_uuids),
+        ).model_dump()
+
+
+@mcp.tool()
+@_mcp_error_boundary
+def ask_set_feedback(
+    ask_id: str,
+    feedback: AskFeedback,
+    note: str = "",
+) -> dict[str, Any]:
+    """Record optional user feedback ('good', 'bad', or 'none') and diagnostic note on an ask trace."""
+    with _tool_client() as client:
+        return client.update_ask_trace(
+            ask_id,
+            AskTraceUpdate(feedback=feedback, feedback_note=note),
+        ).model_dump()
+
+
+def run_mcp_server() -> None:
+    mcp.run()

@@ -1,0 +1,73 @@
+{% extends "base.html" %}
+{% import "_manage_assets.html" as ui %}
+{% block global_flash %}{% endblock %}
+{% block content %}
+<div class="card">
+  <div class="manage-header">
+    <h1 style="margin:0;">Manage Users</h1>
+    <div class="manage-toolbar">
+      <div class="filter-box">
+        <span class="filter-icon">{{ ui.icon_search() }}</span>
+        <input
+          class="filter-input"
+          type="search"
+          value="{{ filter_q | default('') }}"
+          placeholder="Filter users..."
+          aria-label="Filter users"
+          oninput="filterManageTable(this)"
+        >
+      </div>
+      <a class="icon-btn icon-btn-lg icon-btn-primary" href="/manage/users/new" title="New User" aria-label="New User">
+        {{ ui.icon_plus(18) }}
+      </a>
+    </div>
+  </div>
+
+  {{ ui.flash_messages(msg, error) }}
+
+  {% if users %}
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Username</th>
+          <th>Display Name</th>
+          <th>Email</th>
+          <th>Role</th>
+          <th>Tokens</th>
+          <th style="text-align:right;">Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for u in users %}
+          <tr class="data-row" data-filter="{{ u.username }} {{ u.display_name }} {{ u.email }} {{ u.role }}">
+            <td><code>{{ u.username }}</code></td>
+            <td>{{ u.display_name }}</td>
+            <td style="color:var(--muted);">{{ u.email or '—' }}</td>
+            <td><span class="badge">{{ u.role }}</span></td>
+            <td><span class="badge">{{ token_counts.get(u.id, 0) }}</span></td>
+            <td style="white-space:nowrap;text-align:right;">
+              <div class="row-actions">
+                <a class="icon-btn" href="/manage/users/{{ u.id }}/edit" title="Edit user" aria-label="Edit user">
+                  {{ ui.icon_pencil() }}
+                </a>
+                <form action="/manage/users/{{ u.id }}/delete" method="post" data-confirm="Delete user {{ u.username }} and all their tokens?">
+                  <button class="icon-btn icon-btn-danger" type="submit" title="Delete user" aria-label="Delete user">
+                    {{ ui.icon_trash() }}
+                  </button>
+                </form>
+              </div>
+            </td>
+          </tr>
+        {% endfor %}
+        <tr class="no-filter-matches" hidden>
+          <td colspan="6" style="color:var(--muted);text-align:center;padding:1rem;">
+            No matching users.
+          </td>
+        </tr>
+      </tbody>
+    </table>
+  {% else %}
+    <p style="color:var(--muted);margin-top:0.5rem;">{% if filter_q %}No users match "{{ filter_q }}".{% else %}No users found.{% endif %}</p>
+  {% endif %}
+</div>
+{% endblock %}

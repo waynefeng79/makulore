@@ -1,0 +1,108 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:1rem;flex-wrap:wrap;">
+    <div>
+      <span class="badge">{{ source.source_type }}</span>
+      <span class="badge">{{ source.uuid }}</span>
+      <h1 style="margin:0.35rem 0;">{{ source.title }}</h1>
+      <div style="font-size:0.88rem;color:var(--muted);">
+        Ingested by <strong>{{ source.ingested_by }}</strong> on {{ source.created_at }}
+        {% if source.original_filename %} · File: <code>{{ source.original_filename }}</code> ({{ source.size_bytes }} bytes){% endif %}
+        {% if source.sha256 %} · SHA-256: <code>{{ source.sha256[:16] }}...</code>{% endif %}
+      </div>
+      {% if source.canonical_url %}
+        <p style="margin:0.5rem 0 0;">
+          {% if is_safe_http_url(source.canonical_url) %}
+            URL: <a href="{{ source.canonical_url }}" target="_blank" rel="noopener noreferrer">{{ source.canonical_url }}</a>
+          {% else %}
+            Source ID: <code>{{ source.canonical_url }}</code>
+          {% endif %}
+        </p>
+      {% endif %}
+      {% if source.parent_source_uuid %}
+        <p style="margin:0.4rem 0 0;">
+          Parent Email/Source: <a href="/sources/{{ source.parent_source_uuid }}">{{ source.parent_source_uuid }}</a>
+        </p>
+      {% endif %}
+    </div>
+
+    {% if (source.source_type == 'file' and source.stored_relpath) or (user and user.role == 'admin') %}
+      <div style="display:flex;gap:0.5rem;flex-wrap:wrap;align-items:center;">
+        {% if source.source_type == 'file' and source.stored_relpath %}
+          <a class="btn btn-primary" href="/sources/{{ source.uuid }}/raw?download=1">Download Original File</a>
+          <a class="btn" href="/sources/{{ source.uuid }}/raw" target="_blank" rel="noopener noreferrer">Open Raw</a>
+        {% endif %}
+        {% if user and user.role == 'admin' %}
+          <form
+            action="/manage/sources/{{ source.uuid }}/delete"
+            method="post"
+            style="display:inline;"
+            data-confirm="Delete source {{ source.title }} and all its records?"
+          >
+            <button class="btn btn-danger" type="submit">Delete Source</button>
+          </form>
+        {% endif %}
+      </div>
+    {% endif %}
+  </div>
+
+  {% if source.metadata %}
+    <details style="margin-top:0.85rem;">
+      <summary style="cursor:pointer;font-size:0.88rem;color:var(--muted);">Source Metadata</summary>
+      <pre style="background:#f1f5f9;padding:0.75rem;border-radius:6px;overflow-x:auto;">{{ source.metadata | tojson(indent=2) }}</pre>
+    </details>
+  {% endif %}
+</div>
+
+{% if source.children %}
+  <div class="card">
+    <h2>Attachments / Child Sources ({{ source.children | length }})</h2>
+    <ul>
+      {% for child in source.children %}
+        <li>
+          <a href="/sources/{{ child.uuid }}">{{ child.original_filename or child.title }}</a>
+          <span class="badge">{{ child.record_count }} records</span>
+        </li>
+      {% endfor %}
+    </ul>
+  </div>
+{% endif %}
+
+<div class="card">
+  <h2>Extracted Records ({{ source.records | length }})</h2>
+  {% if source.records %}
+    {% for rec in source.records %}
+      <div class="record-card">
+        <div>
+          {% if rec.status != 'active' and can_curate %}
+            <strong><a href="/kb/{{ rec.title_full_path }}?mode=manage&amp;active_only=0#rec-{{ rec.uuid }}">{{ rec.title_name }}</a></strong>
+          {% else %}
+            <strong><a href="/kb/{{ rec.title_full_path }}#rec-{{ rec.uuid }}">{{ rec.title_name }}</a></strong>
+          {% endif %}
+          {% if rec.heading_path %} &rsaquo; {{ rec.heading_path | join(' › ') }}{% endif %}
+          <span class="badge badge-{{ rec.status }}">{{ rec.status }}</span>
+          {% if rec.locator %}<span class="badge">{{ rec.locator }}</span>{% endif %}
+        </div>
+        <div class="wiki-body" style="margin-top:0.35rem;">{{ render_md(rec.content_md) | safe }}</div>
+      </div>
+    {% endfor %}
+  {% else %}
+    <p style="color:var(--muted);">No records reference this source yet.</p>
+  {% endif %}
+</div>
+
+{% if is_pdf and source.stored_relpath %}
+  <div class="card">
+    <h2>PDF Preview</h2>
+    <iframe src="/sources/{{ source.uuid }}/raw" style="width:100%;height:650px;border:1px solid var(--border);border-radius:6px;"></iframe>
+  </div>
+{% endif %}
+
+{% if preview_html %}
+  <div class="card">
+    <h2>Parsed Content Preview</h2>
+    <div class="wiki-body">{{ preview_html | safe }}</div>
+  </div>
+{% endif %}
+{% endblock %}

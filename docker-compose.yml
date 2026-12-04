@@ -1,0 +1,23 @@
+services:
+  makulore:
+    build: .
+    container_name: makulore
+    ports:
+      - "${MAKULORE_BIND_HOST:-0.0.0.0}:${MAKULORE_PORT:-8000}:8000"
+    volumes:
+      - makulore_data:/data
+    environment:
+      MAKULORE_DATA_DIR: /data
+      MAKULORE_AUTH_MODE: ${MAKULORE_AUTH_MODE:-token}
+      MAKULORE_ALLOW_ANON_READ: ${MAKULORE_ALLOW_ANON_READ:-false}
+      MAKULORE_ADMIN_USER: ${MAKULORE_ADMIN_USER:-admin}
+      MAKULORE_ADMIN_PASSWORD: ${MAKULORE_ADMIN_PASSWORD:-}
+      MAKULORE_ADMIN_TOKEN: ${MAKULORE_ADMIN_TOKEN:-}
+      MAKULORE_SECRET_KEY: ${MAKULORE_SECRET_KEY:-}
+      MAKULORE_TRUST_PROXY_HEADERS: ${MAKULORE_TRUST_PROXY_HEADERS:-false}
+      MAKULORE_ASK_HIT_QUOTA: ${MAKULORE_ASK_HIT_QUOTA:-20}
+      MAKULORE_ASK_RECORD_QUOTA: ${MAKULORE_ASK_RECORD_QUOTA:-40}
+    restart: unless-stopped
+
+volumes:
+  makulore_data:

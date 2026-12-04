@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block global_flash %}{% endblock %}
+{% block content %}
+<div class="card">
+  <h1 style="margin-top:0;">
+    {% if folder_obj is not none %}
+      Edit Folder: {{ folder_obj.path if folder_obj.path else '(root)' }}
+    {% else %}
+      Configure Folder
+    {% endif %}
+  </h1>
+  {% if error %}
+    <div class="alert-error">{{ error }}</div>
+  {% endif %}
+  <form action="/manage/folders/save" method="post">
+    <div class="form-group">
+      <label>Folder Path (leave blank for Global / Root)</label>
+      {% if folder_obj is not none and not folder_obj.path %}
+        <input type="hidden" name="path" value="">
+        <input type="text" value="(root)" disabled>
+      {% elif folder_obj is not none %}
+        <input type="hidden" name="original_path" value="{{ folder_obj.path }}">
+        <input type="text" name="path" value="{{ folder_obj.path }}" required>
+        <div style="font-size:0.78rem;color:var(--muted);margin-top:0.25rem;">
+          Changing this path renames or moves nested subfolders and Titles into the new folder.
+        </div>
+      {% else %}
+        <input type="hidden" name="is_create" value="1">
+        <input type="text" name="path" placeholder="e.g., platform or platform/auth">
+      {% endif %}
+    </div>
+    <div class="form-group">
+      <label>Shared Folder Description (used by Stage 1 LLM routing)</label>
+      <textarea name="description" rows="3" placeholder="What domain or topics belong in this folder?">{{ folder_obj.description if folder_obj is not none else '' }}</textarea>
+    </div>
+    <div class="form-group">
+      <label>Shared Folder System Prompt (inherited by all Titles under this folder)</label>
+      <textarea name="system_prompt" rows="6" placeholder="Shared extraction conventions, required tags, formatting rules...">{{ folder_obj.system_prompt if folder_obj is not none else '' }}</textarea>
+    </div>
+    <div style="display:flex;gap:0.5rem;">
+      <button class="btn btn-primary" type="submit">Save Folder</button>
+      <a class="btn" href="/manage/folders">Cancel</a>
+    </div>
+  </form>
+</div>
+{% endblock %}

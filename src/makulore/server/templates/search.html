@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h1 style="margin-top:0;">Search Knowledge Base</h1>
+  <form action="/search" method="get" style="display:flex;gap:0.5rem;flex-wrap:wrap;">
+    <input type="search" name="q" value="{{ query }}" placeholder="Search..." style="flex:1;min-width:220px;padding:0.45rem 0.6rem;border:1px solid var(--border);border-radius:6px;">
+    <select name="type" style="padding:0.45rem 0.6rem;border:1px solid var(--border);border-radius:6px;">
+      <option value="">All types</option>
+      <option value="record" {% if entity_type == 'record' %}selected{% endif %}>Records</option>
+      <option value="title" {% if entity_type == 'title' %}selected{% endif %}>Titles</option>
+      <option value="heading" {% if entity_type == 'heading' %}selected{% endif %}>Headings</option>
+      <option value="source" {% if entity_type == 'source' %}selected{% endif %}>Sources</option>
+    </select>
+    <button class="btn btn-primary" type="submit">Search</button>
+  </form>
+</div>
+
+{% if query %}
+  <div class="card">
+    <h2>Results for "{{ query }}" ({{ hits | length }})</h2>
+    {% if hits %}
+      {% for hit in hits %}
+        <div class="record-card">
+          <div>
+            <span class="badge">{{ hit.entity_type }}</span>
+            <a href="{{ hit.url }}"><strong>{{ hit.title_path or hit.entity_id }}</strong></a>
+            {% if hit.heading_path %} &rsaquo; {{ hit.heading_path }}{% endif %}
+          </div>
+          {% if hit.snippet %}
+            <p style="margin:0.4rem 0 0;font-size:0.92rem;">{{ hit.snippet | safe }}</p>
+          {% endif %}
+        </div>
+      {% endfor %}
+    {% else %}
+      <p style="color:var(--muted);">No matching results found.</p>
+    {% endif %}
+  </div>
+{% endif %}
+{% endblock %}

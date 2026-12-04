@@ -1,0 +1,192 @@
+{% extends "base.html" %}
+{% import "_manage_assets.html" as ui %}
+{% block global_flash %}{% endblock %}
+{% block content %}
+<div class="card">
+  <div class="manage-header">
+    <div>
+      <div style="font-size:0.82rem;color:var(--muted);">
+        Trace <code>{{ trace.id }}</code> · Asked by <strong>{{ trace.asked_by }}</strong> on {{ trace.created_at }}
+      </div>
+      <h1 style="margin:0.25rem 0 0;">{{ trace.question }}</h1>
+    </div>
+    <div style="display:flex;gap:0.45rem;align-items:center;">
+      <a class="btn btn-sm" href="/manage/asks">Back to Ask Logs</a>
+      <form action="/manage/asks/{{ trace.id }}/delete" method="post" style="margin:0;" data-confirm="Delete this ask trace?">
+        <button class="btn btn-danger btn-sm" type="submit">Delete Trace</button>
+      </form>
+    </div>
+  </div>
+
+  {{ ui.flash_messages(msg, error) }}
+
+  <div style="margin-top:0.75rem;display:flex;gap:0.5rem;align-items:center;flex-wrap:wrap;">
+    <span>Feedback: <span class="badge badge-feedback-{{ trace.feedback }}">{{ trace.feedback }}</span></span>
+    {% if trace.feedback_at %}
+      <span style="font-size:0.82rem;color:var(--muted);">Recorded at {{ trace.feedback_at }}</span>
+    {% endif %}
+  </div>
+
+  <form action="/manage/asks/{{ trace.id }}/feedback" method="post" style="margin-top:0.75rem;display:flex;gap:0.5rem;flex-wrap:wrap;align-items:center;">
+    <input type="hidden" name="return_to" value="/manage/asks/{{ trace.id }}">
+    <select name="feedback" style="width:auto;padding:0.3rem;">
+      <option value="none" {% if trace.feedback == 'none' %}selected{% endif %}>none</option>
+      <option value="good" {% if trace.feedback == 'good' %}selected{% endif %}>good</option>
+      <option value="bad" {% if trace.feedback == 'bad' %}selected{% endif %}>bad</option>
+    </select>
+    <input
+      type="text"
+      name="feedback_note"
+      value="{{ trace.feedback_note }}"
+      placeholder="Optional diagnostic note..."
+      style="flex:1;min-width:220px;"
+    >
+    <button class="btn btn-primary btn-sm" type="submit">Save Feedback</button>
+  </form>
+</div>
+
+<div class="card">
+  <h2 style="margin-top:0;">
+    Step 1: Candidate Headings &amp; BM25 Hints
+    <span style="font-size:0.82rem;font-weight:normal;color:var(--muted);">
+      ({% if trace.step1_heading_quota %}quota: {{ trace.step1_heading_quota }} headings{% else %}full catalog{% endif %}, {{ trace.step1_record_hit_quota }} BM25 hits)
+    </span>
+  </h2>
+
+  <details open>
+    <summary style="cursor:pointer;font-weight:600;font-size:0.9rem;">
+      Candidate Headings ({{ trace.step1_headings | length }}) across {{ trace.step1_titles | length }} Title(s)
+    </summary>
+    {% if trace.step1_headings %}
+      <ul style="margin-top:0.5rem;">
+        {% for h in trace.step1_headings %}
+          <li>
+            {% if h.status == 'deleted' %}
+              <code>{{ h.id[:8] }}</code> <span class="badge badge-archived">deleted</span>
+            {% else %}
+              <a href="/kb/{{ h.title_full_path }}?mode=manage&amp;active_only=0#h-{{ h.id }}"><code>{{ h.title_full_path }}</code> &rsaquo; {{ h.path | join(' › ') }}</a>
+              {% if h.status == 'archived' %}<span class="badge badge-archived">archived</span>{% endif %}
+            {% endif %}
+          </li>
+        {% endfor %}
+      </ul>
+    {% else %}
+      <p style="color:var(--muted);font-size:0.85rem;">No headings returned in Step 1.</p>
+    {% endif %}
+  </details>
+
+  {% if trace.step1_bm25_records %}
+    <details style="margin-top:0.65rem;">
+      <summary style="cursor:pointer;font-weight:600;font-size:0.9rem;">
+        Step 1 BM25 Record Hints ({{ trace.step1_bm25_records | length }})
+      </summary>
+      <ul style="margin-top:0.5rem;">
+        {% for r in trace.step1_bm25_records %}
+          <li>
+            {% if r.status == 'deleted' %}
+              <code>{{ r.uuid[:8] }}</code> <span class="badge badge-archived">deleted</span>
+            {% else %}
+              <a href="/kb/{{ r.title_full_path }}{% if r.status != 'active' %}?mode=manage&amp;active_only=0{% endif %}#rec-{{ r.uuid }}"><code>{{ r.title_full_path }}</code> &rsaquo; {{ r.heading_path | join(' › ') }} (<code>{{ r.uuid[:8] }}</code>)</a>
+              <span class="badge badge-{{ r.status }}">{{ r.status }}</span>
+            {% endif %}
+          </li>
+        {% endfor %}
+      </ul>
+    </details>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2 style="margin-top:0;">
+    Step 2: Retrieved Records ({{ trace.step2_records | length }})
+    <span style="font-size:0.82rem;font-weight:normal;color:var(--muted);">
+      (record quota: {{ trace.step2_record_quota or 'all' }})
+    </span>
+  </h2>
+
+  {% if trace.step2_selected_titles %}
+    <div style="font-size:0.85rem;margin-bottom:0.4rem;">
+      <strong>Selected Titles ({{ trace.step2_selected_titles | length }}):</strong>
+      {% for t in trace.step2_selected_titles %}
+        {% if t.status == 'deleted' %}
+          <span class="badge badge-archived">{{ t.id[:8] }} (deleted)</span>
+        {% else %}
+          <a class="badge" href="/kb/{{ t.full_path }}{% if t.status == 'archived' %}?mode=manage&amp;active_only=0{% endif %}">{{ t.full_path }}{% if t.status == 'archived' %} (archived){% endif %}</a>
+        {% endif %}
+      {% endfor %}
+    </div>
+  {% endif %}
+
+  {% if trace.step2_selected_headings %}
+    <div style="font-size:0.85rem;margin-bottom:0.4rem;">
+      <strong>Selected Headings ({{ trace.step2_selected_headings | length }}):</strong>
+      {% for h in trace.step2_selected_headings %}
+        {% if h.status == 'deleted' %}
+          <span class="badge badge-archived">{{ h.id[:8] }} (deleted)</span>
+        {% else %}
+          <a class="badge" href="/kb/{{ h.title_full_path }}?mode=manage&amp;active_only=0#h-{{ h.id }}">{{ h.title_full_path }} › {{ h.path | join(' › ') }}</a>
+        {% endif %}
+      {% endfor %}
+    </div>
+  {% endif %}
+
+  {% if trace.step2_queries %}
+    <div style="font-size:0.85rem;margin-bottom:0.6rem;">
+      <strong>PRF Queries:</strong>
+      {% for q_str in trace.step2_queries %}
+        <code>{{ q_str }}</code>{% if not loop.last %}, {% endif %}
+      {% endfor %}
+    </div>
+  {% endif %}
+
+  {% if trace.step2_records %}
+    {% for r in trace.step2_records %}
+      <div class="record-card">
+        <div>
+          {% if r.status == 'deleted' %}
+            <code>{{ r.uuid }}</code> <span class="badge badge-archived">deleted</span>
+          {% else %}
+            <strong><a href="/kb/{{ r.title_full_path }}{% if r.status != 'active' %}?mode=manage&amp;active_only=0{% endif %}#rec-{{ r.uuid }}">{{ r.title_full_path }}</a></strong>
+            {% if r.heading_path %} &rsaquo; {{ r.heading_path | join(' › ') }}{% endif %}
+            <span class="badge badge-{{ r.status }}">{{ r.status }}</span>
+            <span class="badge">{{ r.uuid[:8] }}</span>
+            {% if r.source_title %}
+              <span style="font-size:0.8rem;color:var(--muted);">Source: <a href="/sources/{{ r.source_id }}">{{ r.source_title }}</a>{% if r.locator %} ({{ r.locator }}){% endif %}</span>
+            {% endif %}
+          {% endif %}
+        </div>
+        {% if r.content_md %}
+          <div style="margin-top:0.35rem;font-size:0.88rem;white-space:pre-wrap;color:var(--muted);">{{ r.content_md[:320] }}{% if r.content_md | length > 320 %}...{% endif %}</div>
+        {% endif %}
+      </div>
+    {% endfor %}
+  {% else %}
+    <p style="color:var(--muted);margin:0;">Step 2 has not retrieved any records yet.</p>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2 style="margin-top:0;">Final Answer</h2>
+  {% if answer_html %}
+    <div class="wiki-body">{{ answer_html | safe }}</div>
+  {% else %}
+    <p style="color:var(--muted);margin:0;">No answer saved for this trace yet.</p>
+  {% endif %}
+
+  {% if trace.cited_records %}
+    <h3 style="margin-top:1rem;">Cited Records ({{ trace.cited_records | length }})</h3>
+    <ul>
+      {% for r in trace.cited_records %}
+        <li>
+          {% if r.status == 'deleted' %}
+            <code>{{ r.uuid }}</code> <span class="badge badge-archived">deleted</span>
+          {% else %}
+            <a href="/kb/{{ r.title_full_path }}{% if r.status != 'active' %}?mode=manage&amp;active_only=0{% endif %}#rec-{{ r.uuid }}">{{ r.title_full_path }} &rsaquo; {{ r.heading_path | join(' › ') }} (<code>{{ r.uuid[:8] }}</code>)</a>
+            <span class="badge badge-{{ r.status }}">{{ r.status }}</span>
+          {% endif %}
+        </li>
+      {% endfor %}
+    </ul>
+  {% endif %}
+</div>
+{% endblock %}

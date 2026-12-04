@@ -1,0 +1,94 @@
+{% import "_manage_assets.html" as ui %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ page_title }}</title>
+  <link rel="stylesheet" href="/static/style.css?v=18">
+  <script src="/static/app.js?v=18" defer></script>
+  <script>
+  (function () {
+    try {
+      var saved = parseInt(localStorage.getItem("makulore.sidebarWidth") || "", 10);
+      if (!isNaN(saved) && saved >= 200) {
+        var maxW = Math.max(240, Math.min(680, Math.floor((window.innerWidth || 1280) * 0.6)));
+        document.documentElement.style.setProperty("--sidebar-w", Math.min(saved, maxW) + "px");
+      }
+    } catch (e) {}
+  })();
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/">Makulore</a>
+    <nav class="topbar-nav">
+      <a href="/manage/titles">Titles</a>
+      <a href="/manage/folders">Folders</a>
+      <a href="/manage/sources">Sources</a>
+      {% if user and user.role == 'admin' %}
+        <a href="/manage/users">Users</a>
+        <a href="/manage/asks">Ask Logs</a>
+      {% endif %}
+      {% if user %}
+        <a href="/account">Account</a>
+        <span class="badge">{{ user.username }} ({{ user.role }})</span>
+        {% if auth_mode == 'token' %}
+          <form action="/logout" method="post" style="display:inline;">
+            <button class="btn btn-sm" type="submit">Logout</button>
+          </form>
+        {% endif %}
+      {% elif auth_mode == 'token' %}
+        <a class="btn btn-sm" href="/login">Sign in</a>
+      {% endif %}
+    </nav>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar">
+      <h2>Knowledge Tree</h2>
+      <div class="sidebar-search-wrap">
+        <form class="sidebar-search-form" action="/search" method="get">
+          <div class="filter-box sidebar-search-box">
+            <span class="filter-icon">{{ ui.icon_search() }}</span>
+            <input
+              id="sidebar-search-input"
+              class="filter-input sidebar-search-input"
+              type="search"
+              name="q"
+              value="{{ query | default('') }}"
+              placeholder="Search knowledge base..."
+              autocomplete="off"
+              aria-label="Search knowledge base"
+            >
+          </div>
+        </form>
+        <div id="sidebar-search-results" class="live-search-results" aria-live="polite" hidden></div>
+      </div>
+
+      <ul class="tree-list tree-root">
+        {% for node in tree %}
+          {% include "_tree_node.html" %}
+        {% endfor %}
+      </ul>
+    </aside>
+
+    <div
+      id="layout-splitter"
+      class="layout-splitter"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Resize Knowledge Tree panel"
+      title="Drag to resize (double-click to reset)"
+      tabindex="0"
+    ></div>
+
+    <main class="main-content">
+      {% block global_flash %}
+        {{ ui.flash_messages(request.query_params.get('msg', ''), request.query_params.get('error', '')) }}
+      {% endblock %}
+      {% block content %}{% endblock %}
+    </main>
+  </div>
+</body>
+</html>

@@ -1,0 +1,60 @@
+{% set field_labels = {
+  'content_md': 'Content',
+  'heading': 'Heading',
+  'title': 'Title',
+  'locator': 'Locator',
+  'status': 'Status',
+  'superseded_by_uuid': 'Superseded by',
+  'order': 'Heading order',
+  'parent': 'Parent',
+  'position': 'Position',
+  'folder_path': 'Folder',
+  'slug': 'Slug',
+  'name': 'Name',
+  'description': 'Description',
+  'system_prompt': 'System prompt',
+  'source_title': 'Source title',
+  'preview': 'Preview',
+  'reason': 'Reason'
+} %}
+{% if changes %}
+  <div class="curation-changes">
+    {% for key, val in changes.items() %}
+      {% set label = field_labels.get(key, key | replace('_', ' ') | capitalize) %}
+      <div class="diff-row">
+        <span class="diff-field">{{ label }}:</span>
+        {% if val is mapping and 'diff' in val %}
+          <div class="diff-patch" role="region" aria-label="{{ label }} patch">
+            {% for dline in (val.diff or '').splitlines() %}
+              {% if dline.startswith('@@') %}
+                <div class="diff-line diff-line-hunk">{{ dline }}</div>
+              {% elif dline.startswith('+') %}
+                <div class="diff-line diff-line-add">{{ dline }}</div>
+              {% elif dline.startswith('-') %}
+                <div class="diff-line diff-line-del">{{ dline }}</div>
+              {% else %}
+                <div class="diff-line diff-line-ctx">{{ dline }}</div>
+              {% endif %}
+            {% endfor %}
+          </div>
+        {% elif val is mapping and 'old' in val and 'new' in val %}
+          {% if val.old is iterable and val.old is not string and val.old is not mapping %}
+            <span class="diff-old-inline">{{ val.old | join(' → ') }}</span>
+            <span class="diff-arrow">&rarr;</span>
+            <span class="diff-new-inline">{{ val.new | join(' → ') }}</span>
+          {% elif key == 'superseded_by_uuid' %}
+            <span class="diff-old-inline" title="{{ val.old or '' }}">{{ val.old[:8] if val.old else '—' }}</span>
+            <span class="diff-arrow">&rarr;</span>
+            <span class="diff-new-inline" title="{{ val.new or '' }}">{{ val.new[:8] if val.new else '—' }}</span>
+          {% else %}
+            <span class="diff-old-inline">{{ val.old if (val.old is not none and val.old != '') else '—' }}</span>
+            <span class="diff-arrow">&rarr;</span>
+            <span class="diff-new-inline">{{ val.new if (val.new is not none and val.new != '') else '—' }}</span>
+          {% endif %}
+        {% else %}
+          <span class="diff-snapshot-val">{{ val if (val is not none and val != '') else '—' }}</span>
+        {% endif %}
+      </div>
+    {% endfor %}
+  </div>
+{% endif %}

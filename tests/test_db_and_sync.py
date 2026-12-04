@@ -1,0 +1,1478 @@
+"""Tests for SQLite repository, nested headings, record lifecycle, Markdown sync, and FTS5."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from makulore.db.database import Database
+from makulore.db.repository import ConflictError, MakuloreRepository, ValidationError
+from makulore.markdown_sync.renderer import MarkdownSyncManager, render_markdown_to_html
+from makulore.models import (
+    CommitEntryPayload,
+    CommitRequest,
+    FolderUpsert,
+    HeadingContextRequest,
+    IngestionPlan,
+    IngestionPlanEntry,
+    IngestionSourceSpec,
+    RecordUpdate,
+    TitleCreate,
+    TitleUpdate,
+)
+
+
+def _setup_repo(tmp_path: Path) -> tuple[MakuloreRepository, MarkdownSyncManager]:
+    db = Database(tmp_path / "makulore.sqlite3")
+    db.initialize()
+    repo = MakuloreRepository(db)
+    sync = MarkdownSyncManager(tmp_path / "kb")
+    return repo, sync
+
+
+def test_title_folder_tree_and_markdown_sync_on_move_and_delete(tmp_path: Path) -> None:
+    repo, sync = _setup_repo(tmp_path)
+
+    t1 = repo.create_title(
+        TitleCreate(
+            folder_path="platform/auth",
+            name="OAuth2 Service",
+            description="Authentication flows",
+            system_prompt="Extract token lifetimes.",
+        )
+    )
+    t2 = repo.create_title(TitleCreate(folder_path="", name="Glossary", description="Terms"))
+    sync.write_title(t1)
+    sync.write_title(t2)
+
+    expected_md = tmp_path / "kb" / "platform" / "auth" / "oauth2-service.md"
+    assert expected_md.exists()
+    assert "# OAuth2 Service" in expected_md.read_text(encoding="utf-8")
+
+    # Tree structure
+    tree = repo.build_folder_tree()
+    assert [n.name for n in tree] == ["platform", "Glossary"]
+    assert tree[0].kind == "folder"
+    assert tree[0].children[0].name == "auth"
+
+    # Update/move title to another folder; old file and empty dirs must be cleaned up
+    updated, old_rel = repo.update_title(
+        t1.id, TitleUpdate(folder_path="security", slug="oauth-core")
+    )
+    new_path = sync.write_title(updated, old_relpath=old_rel)
+    assert new_path == (tmp_path / "kb" / "security" / "oauth-core.md").resolve()
+    assert new_path.exists()
+    assert not expected_md.exists()
+    assert not (tmp_path / "kb" / "platform").exists()
+
+    # Delete title removes .md file
+    del_rel = repo.delete_title(t2.id)
+    sync.delete_title_file(del_rel)
+    assert not (tmp_path / "kb" / "glossary.md").exists()
+
+
+def test_path_traversal_rejected(tmp_path: Path) -> None:
+    repo, _ = _setup_repo(tmp_path)
+    with pytest.raises(ValidationError):
+        repo.create_title(TitleCreate(folder_path="../etc", name="Bad"))
+    with pytest.raises(ValidationError):
+        repo.create_title(TitleCreate(folder_path="..!/etc", name="BadPunct"))
+    with pytest.raises(ValidationError):
+        repo.create_title(TitleCreate(folder_path="C:/windows", name="Bad2"))
+
+
+def test_delete_empty_folder_wildcard_and_unicode_fts(tmp_path: Path) -> None:
+    repo, _ = _setup_repo(tmp_path)
+    repo.upsert_folder(FolderUpsert(path="a_b", description="Empty underscore folder"))
+    repo.upsert_folder(FolderUpsert(path="axb/sub", description="Unrelated folder with title"))
+    repo.create_title(TitleCreate(folder_path="axb/sub", name="Keep Me", description="架构设计"))
+
+    assert repo.delete_empty_folder("a_b") is True
+    # Deleting a_b must NOT delete axb/sub
+    assert repo.get_folder("axb/sub").description == "Unrelated folder with title"
+
+    # Unicode FTS5 search works
+    hits = repo.search("架构设计")
+    assert any(h.entity_type == "title" and h.title_path == "axb/sub/keep-me" for h in hits)
+
+    # FTS5 snippets escape raw HTML while wrapping matches in <mark>
+    src = repo.create_source(
+        source_type="url",
+        title="XSS Probe",
+        canonical_url="https://example.com/xss",
+        parsed_markdown="See <script>alert(1)</script> token_xss here.",
+        ingested_by="alice",
+    )
+    hits_xss = repo.search("token_xss")
+    src_hit = next(h for h in hits_xss if h.entity_id == src.uuid)
+    assert "<script>" not in src_hit.snippet
+    assert "&lt;script&gt;" in src_hit.snippet
+    assert "<mark>token_xss</mark>" in src_hit.snippet
+
+
+def test_nested_headings_cross_title_duplication_and_supersede(tmp_path: Path) -> None:
+    repo, sync = _setup_repo(tmp_path)
+    t_arch = repo.create_title(TitleCreate(folder_path="backend", name="Architecture"))
+    t_ops = repo.create_title(TitleCreate(folder_path="ops", name="Runbooks"))
+
+    src = repo.create_source(
+        source_type="file",
+        title="auth-design.pdf",
+        original_filename="auth-design.pdf",
+        stored_relpath="dummy/auth-design.pdf",
+        sha256="abc123",
+        ingested_by="alice",
+    )
+
+    plan = IngestionPlan(
+        source=IngestionSourceSpec(source_type="file", title="auth-design.pdf"),
+        entries=[
+            IngestionPlanEntry(
+                title_ref="backend/architecture",
+                heading_path=["Security", "Token Lifetimes"],
+                content_md="Access tokens expire after **15 minutes**.",
+                locator="Page 3",
+            ),
+            IngestionPlanEntry(
+                title_ref=t_ops.id,
+                heading_path=["Incident Response"],
+                content_md="Access tokens expire after **15 minutes** (rotate signing key on leak).",
+                locator="Page 3",
+            ),
+        ],
+    )
+    val = repo.validate_plan(plan)
+    assert val.valid
+    assert all(e.heading_status == "NEW" for e in val.entries)
+
+    commit_res, affected = repo.commit_ingestion(
+        CommitRequest(
+            primary_source_uuid=src.uuid,
+            entries=[
+                CommitEntryPayload(
+                    title_ref=e.title_ref,
+                    heading_path=e.heading_path,
+                    content_md=e.content_md,
+                    locator=e.locator,
+                    source_uuid=src.uuid,
+                )
+                for e in plan.entries
+            ],
+        ),
+        ingested_by="alice",
+    )
+    sync.sync_titles(repo, affected)
+    assert len(commit_res.created_records) == 2
+    first_rec_uuid = commit_res.created_records[0].uuid
+
+    # Second validation sees EXISTING headings
+    val2 = repo.validate_plan(plan)
+    assert all(e.heading_status == "EXISTING" for e in val2.entries)
+
+    # Supersede first record
+    src2 = repo.create_source(
+        source_type="url",
+        title="PROJ-123",
+        canonical_url="https://jira.example.com/browse/PROJ-123",
+        ingested_by="bob",
+    )
+    commit2, aff2 = repo.commit_ingestion(
+        CommitRequest(
+            primary_source_uuid=src2.uuid,
+            entries=[
+                CommitEntryPayload(
+                    title_ref="backend/architecture",
+                    heading_path=["Security", "Token Lifetimes"],
+                    content_md="Access tokens now expire after **5 minutes**.",
+                    supersedes_uuid=first_rec_uuid,
+                    source_uuid=src2.uuid,
+                )
+            ],
+        ),
+        ingested_by="bob",
+    )
+    sync.sync_titles(repo, aff2)
+    assert first_rec_uuid in commit2.superseded_record_uuids
+
+    arch_md = (tmp_path / "kb" / "backend" / "architecture.md").read_text(encoding="utf-8")
+    assert "## Security" in arch_md
+    assert "### Token Lifetimes" in arch_md
+    assert "5 minutes" in arch_md
+    assert "15 minutes" not in arch_md
+    assert f"/sources/{src2.uuid}" in arch_md
+    assert "https://jira.example.com/browse/PROJ-123" in arch_md
+
+    html = render_markdown_to_html(arch_md)
+    assert '<h2 id="security">Security</h2>' in html
+    assert '<h3 id="token-lifetimes">Token Lifetimes</h3>' in html
+    assert f'id="rec-{commit2.created_records[0].uuid}"' in html
+
+    xss_html = render_markdown_to_html("Hello <script>alert(1)</script>\n\n<img src=x onerror=alert(1)>")
+    assert "<script>" not in xss_html
+    assert "<img " not in xss_html
+    assert "&lt;script&gt;" in xss_html
+
+    # History preserved in DB when include_inactive=True
+    detail_with_hist = repo.get_title_by_ref(t_arch.id, include_inactive=True)
+    leaf_records = detail_with_hist.headings[0].children[0].records
+    assert len(leaf_records) == 2
+    assert {r.status for r in leaf_records} == {"active", "superseded"}
+
+    # FTS5 search including punctuation query like PROJ-123
+    hits_proj = repo.search("PROJ-123")
+    assert any(h.entity_type == "source" and h.entity_id == src2.uuid for h in hits_proj)
+    hits_tok = repo.search("5 minutes", entity_type="record")
+    assert len(hits_tok) == 1
+    assert hits_tok[0].entity_id == commit2.created_records[0].uuid
+
+    # Archive record via update_record removes it from rendered .md, active headings, and FTS
+    _, aff3 = repo.update_record(
+        commit2.created_records[0].uuid, RecordUpdate(status="archived")
+    )
+    sync.sync_titles(repo, aff3)
+    arch_md_after = (tmp_path / "kb" / "backend" / "architecture.md").read_text(encoding="utf-8")
+    assert "5 minutes" not in arch_md_after
+    assert "## Security" not in arch_md_after
+    assert "### Token Lifetimes" not in arch_md_after
+    assert repo.get_title_by_ref(t_arch.id, include_inactive=False).headings == []
+    assert len(repo.get_title_by_ref(t_arch.id, include_inactive=True).headings) == 1
+    assert repo.search("5 minutes", entity_type="record") == []
+
+
+def test_folder_shared_prompts_and_descriptions_inherit_hierarchically(tmp_path: Path) -> None:
+    repo, _ = _setup_repo(tmp_path)
+
+    repo.upsert_folder(
+        FolderUpsert(
+            path="",
+            description="Global engineering knowledge",
+            system_prompt="Always cite dates in ISO-8601.",
+        )
+    )
+    repo.upsert_folder(
+        FolderUpsert(
+            path="platform",
+            description="Core platform services",
+            system_prompt="Include SLA numbers when mentioned.",
+        )
+    )
+    repo.upsert_folder(
+        FolderUpsert(
+            path="platform/auth",
+            description="Authentication & authorization",
+            system_prompt="",
+        )
+    )
+
+    t = repo.create_title(
+        TitleCreate(
+            folder_path="platform/auth",
+            name="OAuth2",
+            description="OAuth2 tokens",
+            system_prompt="Extract token TTLs.",
+        )
+    )
+
+    assert [fp.path for fp in t.inherited_prompts] == ["", "platform", "platform/auth"]
+    assert "[Global Folder Prompt]\nAlways cite dates in ISO-8601." in t.effective_system_prompt
+    assert "[Folder Prompt: platform]\nInclude SLA numbers when mentioned." in t.effective_system_prompt
+    assert "[Title Prompt: OAuth2]\nExtract token TTLs." in t.effective_system_prompt
+
+    # Folder tree reflects shared folder description and prompt badge
+    tree = repo.build_folder_tree()
+    plat_node = next(n for n in tree if n.kind == "folder" and n.path == "platform")
+    assert plat_node.description == "Core platform services"
+    assert plat_node.has_system_prompt is True
+    auth_node = plat_node.children[0]
+    assert auth_node.path == "platform/auth"
+    assert auth_node.description == "Authentication & authorization"
+    assert auth_node.has_system_prompt is False
+
+    # Clearing parent folder metadata removes it from inheritance without touching Titles
+    assert repo.delete_folder_metadata("platform") is True
+    t_after = repo.get_title_by_ref(t.id)
+    assert [fp.path for fp in t_after.inherited_prompts] == ["", "platform/auth"]
+    assert "Include SLA numbers" not in t_after.effective_system_prompt
+
+
+def test_zero_entry_plan_and_commit_are_rejected(tmp_path: Path) -> None:
+    from pydantic import ValidationError as PydanticValidationError
+
+    repo, _ = _setup_repo(tmp_path)
+    src = repo.create_source(
+        source_type="url",
+        title="Unmatched Doc",
+        canonical_url="https://example.com/unmatched",
+        ingested_by="alice",
+    )
+
+    empty_plan = IngestionPlan(
+        source=IngestionSourceSpec(
+            source_type="url",
+            title="Unmatched Doc",
+            canonical_url="https://example.com/unmatched",
+        ),
+        entries=[],
+    )
+    report = repo.validate_plan(empty_plan)
+    assert report.valid is False
+    assert any("at least 1 entry" in err for err in report.errors)
+
+    with pytest.raises(PydanticValidationError):
+        CommitRequest(primary_source_uuid=src.uuid, entries=[])
+
+    with pytest.raises(ValidationError, match="at least 1 entry"):
+        repo.commit_ingestion(
+            CommitRequest.model_construct(
+                primary_source_uuid=src.uuid,
+                reingest_mode="append",
+                entries=[],
+            ),
+            ingested_by="alice",
+        )
+
+
+def test_empty_headings_auto_pruned_on_delete_move_and_source_delete(tmp_path: Path) -> None:
+    repo, sync = _setup_repo(tmp_path)
+    t = repo.create_title(TitleCreate(folder_path="eng", name="Runbook"))
+    src = repo.create_source(
+        source_type="url",
+        title="Runbook Doc",
+        canonical_url="https://example.com/runbook",
+        ingested_by="alice",
+    )
+
+    # 1. Delete single record under nested A > B > C -> entire empty chain is pruned from DB & FTS
+    commit1, aff1 = repo.commit_ingestion(
+        CommitRequest(
+            primary_source_uuid=src.uuid,
+            entries=[
+                CommitEntryPayload(
+                    title_ref=t.id,
+                    heading_path=["A", "B", "C"],
+                    content_md="Step 1: Restart worker.",
+                    source_uuid=src.uuid,
+                )
+            ],
+        ),
+        ingested_by="alice",
+    )
+    sync.sync_titles(repo, aff1)
+    assert len(repo.get_title_by_ref(t.id, include_inactive=True).headings) == 1
+
+    rec1_uuid = commit1.created_records[0].uuid
+    aff_del = repo.delete_record(rec1_uuid)
+    sync.sync_titles(repo, aff_del)
+
+    assert repo.get_title_by_ref(t.id, include_inactive=True).headings == []
+    with repo.db.readonly() as conn:
+        h_count = conn.execute(
+            "SELECT COUNT(*) AS c FROM headings WHERE title_id = ?", (t.id,)
+        ).fetchone()["c"]
+        assert h_count == 0
+    md_empty = (tmp_path / "kb" / "eng" / "runbook.md").read_text(encoding="utf-8")
+    assert "_No knowledge records ingested yet._" in md_empty
+
+    # 2. Move record from X > Y to X > Z -> empty leaf Y is pruned, X and Z remain
+    commit2, aff2 = repo.commit_ingestion(
+        CommitRequest(
+            primary_source_uuid=src.uuid,
+            entries=[
+                CommitEntryPayload(
+                    title_ref=t.id,
+                    heading_path=["X", "Y"],
+                    content_md="Config timeout = 30s.",
+                    source_uuid=src.uuid,
+                )
+            ],
+        ),
+        ingested_by="alice",
+    )
+    sync.sync_titles(repo, aff2)
+    rec2_uuid = commit2.created_records[0].uuid
+    _, aff_move = repo.update_record(rec2_uuid, RecordUpdate(heading_path=["X", "Z"]))
+    sync.sync_titles(repo, aff_move)
+
+    detail_after_move = repo.get_title_by_ref(t.id, include_inactive=True)
+    assert len(detail_after_move.headings) == 1
+    assert detail_after_move.headings[0].name == "X"
+    assert [c.name for c in detail_after_move.headings[0].children] == ["Z"]
+
+    # 3. Delete Source -> cascades records, prunes now-empty X > Z headings, clears FTS5
+    aff_src_del, _ = repo.delete_source(src.uuid)
+    sync.sync_titles(repo, aff_src_del)
+    assert t.id in aff_src_del
+    assert repo.get_title_by_ref(t.id, include_inactive=True).headings == []
+    assert repo.search("Config timeout", entity_type="record") == []
+    assert repo.search("Runbook Doc", entity_type="source") == []
+
+
+def test_folder_rename_moves_subfolders_titles_md_and_live_search_paths(tmp_path: Path) -> None:
+    repo, sync = _setup_repo(tmp_path)
+    repo.upsert_folder(
+        FolderUpsert(path="eng", description="Engineering", system_prompt="Eng prompt")
+    )
+    repo.upsert_folder(
+        FolderUpsert(
+            path="eng/backend", description="Backend services", system_prompt="Backend prompt"
+        )
+    )
+    t_root = repo.create_title(TitleCreate(folder_path="eng", name="Standards"))
+    t_sub = repo.create_title(TitleCreate(folder_path="eng/backend", name="Auth"))
+    sync.write_title(t_root)
+    sync.write_title(t_sub)
+
+    src = repo.create_source(
+        source_type="url",
+        title="Auth Spec",
+        canonical_url="https://example.com/auth-spec",
+        ingested_by="alice",
+    )
+    commit_res, aff = repo.commit_ingestion(
+        CommitRequest(
+            primary_source_uuid=src.uuid,
+            entries=[
+                CommitEntryPayload(
+                    title_ref=t_sub.id,
+                    heading_path=["JWT"],
+                    content_md="Rotate signing keys quarterly via Vault.",
+                    source_uuid=src.uuid,
+                )
+            ],
+        ),
+        ingested_by="alice",
+    )
+    sync.sync_titles(repo, aff)
+    rec_uuid = commit_res.created_records[0].uuid
+
+    assert (tmp_path / "kb" / "eng" / "standards.md").exists()
+    assert (tmp_path / "kb" / "eng" / "backend" / "auth.md").exists()
+
+    # Rename eng -> platform
+    renamed, moved_titles = repo.rename_folder("eng", "platform", actor="alice")
+    for tid, old_relpath in moved_titles:
+        sync.sync_title(repo, tid, old_relpath=old_relpath)
+
+    assert renamed.path == "platform"
+    assert renamed.description == "Engineering"
+    assert renamed.system_prompt == "Eng prompt"
+    assert renamed.title_count == 2
+
+    folder_paths = {f.path for f in repo.list_folders()}
+    assert "eng" not in folder_paths
+    assert "eng/backend" not in folder_paths
+    assert "platform" in folder_paths
+    assert "platform/backend" in folder_paths
+
+    # Subfolder prompt/description preserved
+    sub_folder = repo.get_folder("platform/backend")
+    assert sub_folder.description == "Backend services"
+    assert sub_folder.system_prompt == "Backend prompt"
+
+    # Markdown files moved and empty old directory removed
+    assert not (tmp_path / "kb" / "eng").exists()
+    assert (tmp_path / "kb" / "platform" / "standards.md").exists()
+    assert (tmp_path / "kb" / "platform" / "backend" / "auth.md").exists()
+
+    # search() resolves live title_path/url WITHOUT reindexing record rows in search_index
+    with repo.db.readonly() as conn:
+        cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(search_index)").fetchall()
+        }
+        assert "title_path" not in cols
+        map_row = conn.execute(
+            "SELECT title_id, fts_rowid FROM search_index_map WHERE entity_type = 'record' AND entity_id = ?",
+            (rec_uuid,),
+        ).fetchone()
+        assert map_row is not None
+        assert map_row["title_id"] == t_sub.id
+        fts_row = conn.execute(
+            "SELECT body FROM search_index WHERE rowid = ?",
+            (map_row["fts_rowid"],),
+        ).fetchone()
+        assert fts_row is not None
+        assert "quarterly" in fts_row["body"]
+
+    rec_hits = repo.search("quarterly Vault", entity_type="record")
+    assert len(rec_hits) == 1
+    assert rec_hits[0].title_path == "platform/backend/auth"
+    assert rec_hits[0].url == f"/kb/platform/backend/auth#rec-{rec_uuid}"
+
+    # Title FTS metadata was refreshed so searching by the new folder name matches moved Titles
+    title_hits = repo.search("platform", entity_type="title")
+    assert {h.entity_id for h in title_hits} == {t_root.id, t_sub.id}
+
+    # Curation history recorded the folder move on moved Titles
+    events = repo.list_curation_events(title_id=t_sub.id)
+    assert any(
+        e.entity_type == "title"
+        and e.action == "updated"
+        and e.actor == "alice"
+        and e.changes.get("folder_path") == {"old": "eng/backend", "new": "platform/backend"}
+        for e in events
+    )
+
+    # Validation & collision guards
+    with pytest.raises(ValidationError):
+        repo.rename_folder("", "other")
+    with pytest.raises(ValidationError):
+        repo.rename_folder("platform", "platform/nested")
+    repo.upsert_folder(FolderUpsert(path="existing", description="Exists"))
+    with pytest.raises(ConflictError):
+        repo.rename_folder("platform", "existing")
+
+
+def test_build_text_patch_diffs_before_capping_long_content(tmp_path: Path) -> None:
+    """Edits near the end of >4000-char records produce an accurate unified diff without truncating out the change."""
+    db = Database(tmp_path / "makulore.db")
+    db.initialize()
+    repo = MakuloreRepository(db)
+
+    repo.create_title(TitleCreate(name="Long Doc", folder_path="eng"))
+    src = repo.create_source(
+        source_type="url",
+        title="Long Src",
+        canonical_url="https://example.com/long",
+        ingested_by="alice",
+    )
+    prefix = "\n".join(f"Line {i:04d}: " + ("x" * 35) for i in range(120))
+    assert len(prefix) > 4500
+    old_text = f"{prefix}\nFinal config value: alpha"
+    new_text = f"{prefix}\nFinal config value: beta"
+
+    commit_res, _ = repo.commit_ingestion(
+        CommitRequest(
+            primary_source_uuid=src.uuid,
+            entries=[
+                CommitEntryPayload(
+                    title_ref="eng/long-doc",
+                    heading_path=["Limits"],
+                    content_md=old_text,
+                    source_uuid=src.uuid,
+                )
+            ],
+        ),
+        ingested_by="alice",
+    )
+    rec = commit_res.created_records[0]
+    repo.update_record(rec.uuid, RecordUpdate(content_md=new_text), actor="alice")
+
+    events = repo.list_curation_events(record_uuid=rec.uuid)
+    diff_text = events[0].changes["content_md"]["diff"]
+    assert "-Final config value: alpha" in diff_text
+    assert "+Final config value: beta" in diff_text
+
+
+def test_move_heading_anchor_and_empty_parent_pruning(tmp_path: Path) -> None:
+    """Anchor-relative heading move works with hidden inactive headings and prunes emptied ancestor headings."""
+    db = Database(tmp_path / "makulore.db")
+    db.initialize()
+    repo = MakuloreRepository(db)
+
+    title = repo.create_title(TitleCreate(name="Anchors", folder_path="eng"))
+    src = repo.create_source(
+        source_type="url",
+        title="Src",
+        canonical_url="https://example.com/a",
+        ingested_by="alice",
+    )
+    commit_res, _ = repo.commit_ingestion(
+        CommitRequest(
+            primary_source_uuid=src.uuid,
+            entries=[
+                CommitEntryPayload(
+                    title_ref="eng/anchors",
+                    heading_path=["First"],
+                    content_md="First body",
+                    source_uuid=src.uuid,
+                ),
+                CommitEntryPayload(
+                    title_ref="eng/anchors",
+                    heading_path=["HiddenSection"],
+                    content_md="Hidden body",
+                    source_uuid=src.uuid,
+                ),
+                CommitEntryPayload(
+                    title_ref="eng/anchors",
+                    heading_path=["EmptyHolder", "NestedTopic"],
+                    content_md="Nested body",
+                    source_uuid=src.uuid,
+                ),
+                CommitEntryPayload(
+                    title_ref="eng/anchors",
+                    heading_path=["Last"],
+                    content_md="Last body",
+                    source_uuid=src.uuid,
+                ),
+            ],
+        ),
+        ingested_by="alice",
+    )
+    # Mark HiddenSection's record archived so HiddenSection becomes invisible in active-only view
+    hidden_rec = commit_res.created_records[1]
+    repo.update_record(hidden_rec.uuid, RecordUpdate(status="archived"), actor="alice")
+
+    full_detail = repo.get_title_by_ref(title.id, include_inactive=True)
+    by_name = {h.name: h for h in full_detail.headings}
+    nested = by_name["EmptyHolder"].children[0]
+
+    # Move NestedTopic out of EmptyHolder right before Last using anchor ID
+    repo.move_heading(
+        title.id,
+        nested.id,
+        None,
+        before_heading_id=by_name["Last"].id,
+        actor="alice",
+    )
+
+    updated = repo.get_title_by_ref(title.id, include_inactive=True)
+    names = [h.name for h in updated.headings]
+    assert "EmptyHolder" not in names  # EmptyHolder pruned cleanly
+    assert names == ["First", "HiddenSection", "NestedTopic", "Last"]
+
+
+def test_title_archive_and_restore_guards(tmp_path: Path) -> None:
+    """Archiving removes Title from catalog/FTS/.md, blocks ingestion/moves into it, and restores losslessly."""
+    repo, sync = _setup_repo(tmp_path)
+
+    t1 = repo.create_title(TitleCreate(folder_path="eng", name="Service"))
+    t2 = repo.create_title(TitleCreate(folder_path="ops", name="Runbook"))
+    src = repo.create_source(
+        source_type="url",
+        title="Spec",
+        canonical_url="https://example.com/spec",
+        ingested_by="alice",
+    )
+    commit_res, _ = repo.commit_ingestion(
+        CommitRequest(
+            primary_source_uuid=src.uuid,
+            entries=[
+                CommitEntryPayload(
+                    title_ref="eng/service",
+                    heading_path=["Limits"],
+                    content_md="Queue capacity is 4096.",
+                    source_uuid=src.uuid,
+                ),
+                CommitEntryPayload(
+                    title_ref="ops/runbook",
+                    heading_path=["Ops"],
+                    content_md="Alert at 80% memory.",
+                    source_uuid=src.uuid,
+                ),
+            ],
+        ),
+        ingested_by="alice",
+    )
+    rec_t1 = commit_res.created_records[0]
+    rec_t2 = commit_res.created_records[1]
+    sync.sync_all(repo)
+    assert (tmp_path / "kb" / "eng" / "service.md").exists()
+
+    # Archive t1
+    archived_detail, old_rel = repo.update_title(
+        "eng/service", TitleUpdate(status="archived"), actor="alice"
+    )
+    assert archived_detail.status == "archived"
+    sync.apply_title_update(archived_detail, old_relpath=old_rel)
+    assert not (tmp_path / "kb" / "eng" / "service.md").exists()
+
+    # Catalog, tree, search, stats exclude t1; include_archived includes t1
+    assert [t.id for t in repo.list_titles_catalog()] == [t2.id]
+    assert {t.id for t in repo.list_titles_catalog(include_archived=True)} == {t1.id, t2.id}
+    assert repo.search("4096") == []
+    assert repo.search("Service", entity_type="title") == []
+    assert repo.get_stats()["titles"] == 1
+    assert repo.get_stats()["records"] == 1
+
+    # Folder containing archived title still cannot be deleted
+    with pytest.raises(ValidationError):
+        repo.delete_empty_folder("eng")
+
+    # Plan validation, commit, and record move into archived title are rejected
+    report = repo.validate_plan(
+        IngestionPlan(
+            source=IngestionSourceSpec(
+                source_type="url",
+                title="S",
+                canonical_url="https://example.com/s2",
+                parsed_markdown="body",
+            ),
+            entries=[
+                IngestionPlanEntry(
+                    title_ref="eng/service",
+                    heading_path=["Limits"],
+                    content_md="New rule",
+                )
+            ],
+        )
+    )
+    assert report.valid is False
+    assert "archived" in report.errors[0].lower()
+    with pytest.raises(ValidationError):
+        repo.commit_ingestion(
+            CommitRequest(
+                primary_source_uuid=src.uuid,
+                entries=[
+                    CommitEntryPayload(
+                        title_ref="eng/service",
+                        heading_path=["Limits"],
+                        content_md="Should fail",
+                        source_uuid=src.uuid,
+                    )
+                ],
+            ),
+            ingested_by="alice",
+        )
+    with pytest.raises(ValidationError):
+        repo.update_record(rec_t2.uuid, RecordUpdate(title_id=t1.id), actor="alice")
+
+    # Restore t1 cleanly (lossless record preservation & FTS + .md restored)
+    restored_detail, old_rel2 = repo.update_title(
+        t1.id, TitleUpdate(status="active"), actor="alice"
+    )
+    sync.apply_title_update(restored_detail, old_relpath=old_rel2)
+    assert restored_detail.status == "active"
+    assert (tmp_path / "kb" / "eng" / "service.md").exists()
+    assert len(repo.search("4096", entity_type="record")) == 1
+    assert repo.get_title_by_ref(t1.id).headings[0].records[0].uuid == rec_t1.uuid
+    events = repo.list_curation_events(title_id=t1.id)
+    assert [e.action for e in events[:2]] == ["restored", "archived"]
+
+
+def test_audit_batch_db_and_renderer_regressions(tmp_path: Path) -> None:
+    """Verify fence closing, TOC anchor sync, reingest isolation, heading moves, and no-op skips."""
+    from makulore.markdown_sync.renderer import _close_unclosed_fences, compute_heading_anchors
+
+    repo, sync = _setup_repo(tmp_path)
+
+    # 1. _close_unclosed_fences ignores inline ```code``` and 4-space indented code, closes real fences
+    inline_sample = "```inline``` text stays open\nRegular line"
+    assert _close_unclosed_fences(inline_sample) == inline_sample
+    indented_sample = "    ```\n    indented code block\n"
+    assert _close_unclosed_fences(indented_sample) == indented_sample
+    unclosed_sample = "```python\nx = 1"
+    assert _close_unclosed_fences(unclosed_sample).endswith("\n```")
+
+    # 2. Root 'batch' slug rejected, con.v1 folder rejected, bare slug prefers active title
+    with pytest.raises(ValidationError):
+        repo.create_title(TitleCreate(folder_path="", name="Batch"))
+    with pytest.raises(ValidationError):
+        repo.upsert_folder(FolderUpsert(path="con.v1"))
+
+    t_active = repo.create_title(TitleCreate(folder_path="team", name="Runbook"))
+    t_arch = repo.create_title(TitleCreate(folder_path="legacy", name="Runbook"))
+    repo.update_title(t_arch.id, TitleUpdate(status="archived"), actor="admin")
+    assert repo.get_title_by_ref("runbook").id == t_active.id
+
+    # 3. Archived title protects records from reingest_mode, and explicit supersedes_uuid works with replace_previous
+    src_primary = repo.create_source(
+        source_type="file", title="Spec", original_filename="spec.md", ingested_by="alice"
+    )
+    src_shared = repo.create_source(
+        source_type="file", title="Shared Att", original_filename="att.pdf", ingested_by="alice"
+    )
+    res1, _ = repo.commit_ingestion(
+        CommitRequest(
+            primary_source_uuid=src_primary.uuid,
+            entries=[
+                CommitEntryPayload(
+                    title_ref=t_active.id,
+                    heading_path=["Setup"],
+                    content_md="Active fact v1",
+                    source_uuid=src_primary.uuid,
+                ),
+                CommitEntryPayload(
+                    title_ref=t_active.id,
+                    heading_path=["Shared"],
+                    content_md="Shared att fact",
+                    source_uuid=src_shared.uuid,
+                ),
+            ],
+        ),
+        ingested_by="alice",
+    )
+    rec_v1 = res1.created_records[0].uuid
+    rec_shared = res1.created_records[1].uuid
+    # Put another record from src_primary into t_arch before archiving another title
+    t_other_arch = repo.create_title(TitleCreate(folder_path="old", name="Archived Target"))
+    repo.commit_ingestion(
+        CommitRequest(
+            primary_source_uuid=src_primary.uuid,
+            entries=[
+                CommitEntryPayload(
+                    title_ref=t_other_arch.id,
+                    heading_path=["Notes"],
+                    content_md="Should remain untouched when archived",
+                    source_uuid=src_primary.uuid,
+                )
+            ],
+        ),
+        ingested_by="alice",
+    )
+    repo.update_title(t_other_arch.id, TitleUpdate(status="archived"), actor="admin")
+
+    res2, _ = repo.commit_ingestion(
+        CommitRequest(
+            primary_source_uuid=src_primary.uuid,
+            reingest_mode="replace_previous",
+            entries=[
+                CommitEntryPayload(
+                    title_ref=t_active.id,
+                    heading_path=["Setup"],
+                    content_md="Active fact v2",
+                    supersedes_uuid=rec_v1,
+                    source_uuid=src_primary.uuid,
+                ),
+                CommitEntryPayload(
+                    title_ref=t_active.id,
+                    heading_path=["Shared"],
+                    content_md="Keep shared untouched",
+                    source_uuid=src_shared.uuid,
+                ),
+            ],
+        ),
+        ingested_by="alice",
+    )
+    # Explicit supersedes_uuid record superseded cleanly (not deleted) and archived title record survived
+    assert rec_v1 in res2.superseded_record_uuids
+    assert rec_v1 not in res2.replaced_record_uuids
+    assert len(repo.get_title_by_ref(t_other_arch.id).headings[0].records) == 1
+    # Shared attachment record was NOT wiped by src_primary replace_previous
+    active_uuids = {r.uuid for h in repo.get_title_by_ref(t_active.id).headings for r in h.records}
+    assert rec_shared in active_uuids
+
+    # 4. update_record distinguishes ["A / B"] from ["A", "B"] and no-op returns empty affected set
+    rec_new_uuid = res2.created_records[0].uuid
+    updated_ab, _ = repo.update_record(
+        rec_new_uuid, RecordUpdate(heading_path=["A / B"]), actor="alice"
+    )
+    assert updated_ab.heading_path == ["A / B"]
+    updated_nested, affected_nested = repo.update_record(
+        rec_new_uuid, RecordUpdate(heading_path=["A", "B"]), actor="alice"
+    )
+    assert updated_nested.heading_path == ["A", "B"]
+    assert t_active.id in affected_nested
+    assert not any(h.name == "A / B" for h in repo.get_title_by_ref(t_active.id).headings)
+
+    _, noop_rec_aff = repo.update_record(rec_new_uuid, RecordUpdate(locator=""), actor="alice")
+    assert noop_rec_aff == set()
+    _, noop_title_rel = repo.update_title(t_active.id, TitleUpdate(name=t_active.name), actor="alice")
+    assert noop_title_rel == ""
+
+    # 5. move_heading rejects invalid sibling and archived titles
+    t_detail = repo.get_title_by_ref(t_active.id)
+    first_hid = t_detail.headings[0].id
+    with pytest.raises(ValidationError):
+        repo.move_heading(t_active.id, first_hid, None, before_heading_id="missing-id")
+    with pytest.raises(ValidationError):
+        repo.reorder_headings(t_other_arch.id, None, [repo.get_title_by_ref(t_other_arch.id).headings[0].id])
+
+    # 6. compute_heading_anchors syncs with rendered_html even when an earlier record body contains # headings
+    first_rec_id = repo.get_title_by_ref(t_active.id).headings[0].records[0].uuid
+    repo.update_record(
+        first_rec_id,
+        RecordUpdate(content_md="# Body Heading\n\nCollision check"),
+        actor="alice",
+    )
+    repo.update_record(
+        rec_new_uuid,
+        RecordUpdate(content_md="Some text", heading_path=["Body Heading"]),
+        actor="alice",
+    )
+    d_sync = repo.get_title_by_ref(t_active.id)
+    md_text = sync.read_title_markdown(d_sync)
+    html_out = render_markdown_to_html(md_text)
+    anchors = compute_heading_anchors(d_sync.name, d_sync.headings, rendered_html=html_out)
+    body_hnode = [h for h in d_sync.headings if h.name == "Body Heading"][0]
+    assert anchors[body_hnode.id] == "body-heading-2"
+    assert f'id="{anchors[body_hnode.id]}"' in html_out
+
+    # 7. search supports folder/slug title_id
+    assert len(repo.search("Some text", title_id="team/runbook")) == 1
+
+
+def test_makulore_ask_repo_retrieval_quotas_and_hydration(tmp_path: Path) -> None:
+    """Verify relaxed Q&A FTS5, heading-first 2-step retrieval, quotas, ID-only traces, and hydration."""
+    from makulore.models import AskRetrieveRequest, AskTraceUpdate
+
+    repo, _ = _setup_repo(tmp_path)
+    t_auth = repo.create_title(
+        TitleCreate(folder_path="platform", name="Auth Service", description="JWT tokens and Redis")
+    )
+    t_ops = repo.create_title(
+        TitleCreate(folder_path="ops", name="Deploy Notes", description="Rollout procedures")
+    )
+    src = repo.create_source(
+        source_type="file", title="Auth Design", original_filename="auth.md", ingested_by="alice"
+    )
+    res_commit, _ = repo.commit_ingestion(
+        CommitRequest(
+            primary_source_uuid=src.uuid,
+            entries=[
+                CommitEntryPayload(
+                    title_ref=t_auth.id,
+                    heading_path=["Security", "Token Rotation"],
+                    content_md="Refresh token rotates every 24h in Redis.",
+                    source_uuid=src.uuid,
+                ),
+                CommitEntryPayload(
+                    title_ref=t_auth.id,
+                    heading_path=["Security", "JWKS Keys"],
+                    content_md="JWKS public keys are cached for 5 minutes.",
+                    source_uuid=src.uuid,
+                ),
+                CommitEntryPayload(
+                    title_ref=t_auth.id,
+                    heading_path=["General"],
+                    content_md="Service startup validates Redis TLS certificates.",
+                    source_uuid=src.uuid,
+                ),
+                CommitEntryPayload(
+                    title_ref=t_ops.id,
+                    heading_path=["Notes"],
+                    content_md="Logical backups run nightly.",
+                    source_uuid=src.uuid,
+                ),
+            ],
+        ),
+        ingested_by="alice",
+    )
+    rec_token = res_commit.created_records[0].uuid
+    rec_jwks = res_commit.created_records[1].uuid
+    rec_general = res_commit.created_records[2].uuid
+
+    # 1. Step 1: exact+plural expansion ('tokens'->'token', 'rotations'->not matched via *, stopwords ignored)
+    # Also 'General' heading surfaces via bm25_hits when question mentions certificates!
+    prep = repo.ask_prepare(
+        "How do we handle tokens and certificates?",
+        asked_by="alice",
+        record_hit_quota=20,
+    )
+    assert prep.ask_id
+    all_headings = {h.id: h for t in prep.titles for h in t.headings}
+    assert prep.total_active_headings == len(all_headings)
+    assert any(h.name == "Token Rotation" and h.bm25_hits >= 1 for h in all_headings.values())
+    assert any(h.name == "General" and h.bm25_hits >= 1 for h in all_headings.values())
+
+    # Exact token matching avoids '*' noise ('log' does not match 'Logical')
+    prep_log = repo.ask_prepare("log", asked_by="alice", record_trace=False)
+    assert prep_log.ask_id == ""
+    assert prep_log.bm25_record_uuids == []
+
+    # Shared catalog helper: include_empty_titles=True includes empty Titles while ask excludes them
+    empty_title = repo.create_title(TitleCreate(folder_path="eng", name="Empty Draft"))
+    full_cat = repo.get_heading_catalog(include_empty_titles=True)
+    assert any(t.id == empty_title.id and t.headings == [] for t in full_cat.titles)
+    prep_after_empty = repo.ask_prepare("certificates", asked_by="alice")
+    assert not any(t.id == empty_title.id for t in prep_after_empty.titles)
+
+    # 2. Step 2: Selecting parent 'Security' expands to both child headings (Token Rotation + JWKS Keys)
+    sec_heading = next(h for h in all_headings.values() if h.name == "Security")
+    gen_heading = next(h for h in all_headings.values() if h.name == "General")
+    ret = repo.ask_retrieve(
+        AskRetrieveRequest(
+            ask_id=prep.ask_id,
+            heading_ids=[sec_heading.id, gen_heading.id],
+            record_quota=2,
+        ),
+        actor="alice",
+    )
+    assert ret.total_matching_records == 3
+    assert ret.records_truncated is True
+    assert ret.record_quota == 2
+    assert len(ret.records) == 2
+
+    # Default dual-cap (record_quota=None -> default_record_quota=40) returns all matching records cleanly
+    ret_all = repo.ask_retrieve(
+        AskRetrieveRequest(
+            ask_id=prep.ask_id,
+            heading_ids=[sec_heading.id, gen_heading.id],
+            queries=["JWKS"],
+        ),
+        actor="alice",
+        default_record_quota=40,
+    )
+    assert ret_all.records_truncated is False
+    assert ret_all.record_quota == 40
+    ret_uuids = {r.uuid for r in ret_all.records}
+    assert {rec_token, rec_jwks, rec_general}.issubset(ret_uuids)
+
+    # 3. Save answer & feedback, then verify ID-only trace hydration survives deletions
+    updated = repo.update_ask_trace(
+        prep.ask_id,
+        AskTraceUpdate(
+            answer_md="Tokens rotate every 24h.",
+            cited_record_uuids=[rec_token],
+            feedback="good",
+            feedback_note="Clear citation",
+        ),
+        actor="alice",
+    )
+    assert updated.feedback == "good"
+    assert updated.feedback_at is not None
+    assert updated.has_answer is True
+
+    # Delete one record and verify hydrated trace reports 'deleted' gracefully
+    repo.delete_record(rec_jwks, actor="alice")
+    detail = repo.get_ask_trace(prep.ask_id)
+    assert detail.answer_md == "Tokens rotate every 24h."
+    assert any(r.uuid == rec_jwks and r.status == "deleted" for r in detail.step2_records)
+    assert detail.cited_records[0].uuid == rec_token
+    assert detail.cited_records[0].status == "active"
+
+    # Clear feedback back to 'none'
+    cleared = repo.update_ask_trace(
+        prep.ask_id, AskTraceUpdate(feedback="none", feedback_note=""), actor="alice"
+    )
+    assert cleared.feedback == "none"
+    assert cleared.feedback_at is None
+
+
+def test_ask_audit_regressions_migration_ranking_unicode_and_chunks(tmp_path: Path) -> None:
+    """Verify FTS heading_path migration, heading priority over queries, Unicode/contractions, and chunking."""
+    import sqlite3
+
+    from makulore.config import ServerConfig
+    from makulore.db.repository import _build_ask_fts_queries
+    from makulore.models import AskRetrieveRequest
+    from makulore.server.app import create_app
+
+    # 1. Pre-28e3155 DB with heading_path UNINDEXED auto-migrates and rebuilds FTS on startup
+    old_data_dir = tmp_path / "legacy_data"
+    old_data_dir.mkdir()
+    legacy_db_path = old_data_dir / "makulore.sqlite3"
+    legacy_db = Database(legacy_db_path)
+    legacy_db.initialize()
+    legacy_repo = MakuloreRepository(legacy_db)
+    legacy_title = legacy_repo.create_title(TitleCreate(folder_path="ops", name="Auth"))
+    legacy_src = legacy_repo.create_source(
+        source_type="file", title="Legacy Auth", original_filename="auth.md", ingested_by="alice"
+    )
+    legacy_repo.commit_ingestion(
+        CommitRequest(
+            primary_source_uuid=legacy_src.uuid,
+            entries=[
+                CommitEntryPayload(
+                    title_ref=legacy_title.id,
+                    heading_path=["KerberosKeytab"],
+                    content_md="Generic placeholder body text.",
+                    source_uuid=legacy_src.uuid,
+                )
+            ],
+        ),
+        ingested_by="alice",
+    )
+    # Simulate old FTS table with heading_path UNINDEXED
+    conn = sqlite3.connect(legacy_db_path)
+    conn.executescript(
+        """
+        DROP TABLE search_index;
+        DELETE FROM search_index_map;
+        CREATE VIRTUAL TABLE search_index USING fts5(
+            entity_type UNINDEXED,
+            entity_id UNINDEXED,
+            title_id UNINDEXED,
+            heading_path UNINDEXED,
+            body,
+            metadata,
+            tokenize = 'unicode61'
+        );
+        """
+    )
+    conn.close()
+
+    migrated_app = create_app(ServerConfig(data_dir=old_data_dir, auth_mode="trusted"))
+    migrated_prep = migrated_app.state.repo.ask_prepare("KerberosKeytab", asked_by="alice")
+    assert len(migrated_prep.bm25_record_uuids) == 1
+
+    # 2. _build_ask_fts_queries handles contractions, Unicode, and >24 words
+    and_q, or_q = _build_ask_fts_queries("What's the database's café 東京 port configuration?")
+    assert '"s"' not in and_q and '"what"' not in and_q
+    assert '"café"' in and_q and '"東京"' in and_q and '"database"' in and_q
+    long_q = "the " * 25 + "uniquesentinel"
+    long_and, _ = _build_ask_fts_queries(long_q)
+    assert '"uniquesentinel"' in long_and
+
+    # 3. ask_retrieve keeps explicit heading_ids selections even when broad queries exceed record_quota
+    repo, _ = _setup_repo(tmp_path / "rank")
+    t1 = repo.create_title(TitleCreate(folder_path="eng", name="Spec"))
+    s1 = repo.create_source(
+        source_type="file", title="SpecDoc", original_filename="spec.md", ingested_by="alice"
+    )
+    commit1, _ = repo.commit_ingestion(
+        CommitRequest(
+            primary_source_uuid=s1.uuid,
+            entries=[
+                CommitEntryPayload(
+                    title_ref=t1.id,
+                    heading_path=["ChosenParent", "Leaf"],
+                    content_md="Exact answer buried here without query keyword.",
+                    source_uuid=s1.uuid,
+                ),
+                *[
+                    CommitEntryPayload(
+                        title_ref=t1.id,
+                        heading_path=["Noise", f"Item {i}"],
+                        content_md=f"deployment procedure variant {i}",
+                        source_uuid=s1.uuid,
+                    )
+                    for i in range(6)
+                ],
+            ],
+        ),
+        ingested_by="alice",
+    )
+    chosen_rec_uuid = commit1.created_records[0].uuid
+    chosen_leaf_id = commit1.created_records[0].heading_id
+
+    # Full heading tree is returned without truncation (>100 headings not needed; >2 headings never truncated)
+    prep_full = repo.ask_prepare("buried", asked_by="alice")
+    kept_full = [h for t in prep_full.titles for h in t.headings]
+    assert prep_full.total_active_headings == len(kept_full) == 9
+    assert any(h.id == chosen_leaf_id and h.bm25_hits >= 1 for h in kept_full)
+
+    # get_headings_context returns ONLY records under the selected heading subtree (omitting Noise records)
+    t_empty = repo.create_title(TitleCreate(folder_path="eng", name="Brand New", system_prompt="Be brief."))
+    contexts = repo.get_headings_context(
+        HeadingContextRequest(heading_ids=[chosen_leaf_id], title_refs=[t_empty.full_path])
+    )
+    assert len(contexts) == 2
+    ctx_empty, ctx_spec = contexts[0], contexts[1]
+    assert ctx_empty.id == t_empty.id and ctx_empty.selected_headings == []
+    assert "Be brief." in ctx_empty.effective_system_prompt
+    assert ctx_spec.id == t1.id
+    assert len(ctx_spec.existing_heading_paths) == 9
+    assert [sh.id for sh in ctx_spec.selected_headings] == [chosen_leaf_id]
+    assert [r.uuid for r in ctx_spec.selected_headings[0].records] == [chosen_rec_uuid]
+
+    prep_rank = repo.ask_prepare("answer", asked_by="alice")
+    ret_rank = repo.ask_retrieve(
+        AskRetrieveRequest(
+            ask_id=prep_rank.ask_id,
+            heading_ids=[chosen_leaf_id],
+            queries=["deployment"],
+            record_quota=3,
+        ),
+        actor="alice",
+    )
+    assert ret_rank.records[0].uuid == chosen_rec_uuid
+
+    # 4. Chunked IN hydration handles >1000 cited IDs gracefully
+    many_ids = [chosen_rec_uuid, *(f"missing-{i}" for i in range(1100))]
+    trace = repo.get_ask_trace(prep_rank.ask_id)
+    assert trace.id == prep_rank.ask_id
+    chunk_rows = repo._batch_heading_paths_for_rows
+    assert callable(chunk_rows)
+    with repo.db.connection() as c2:
+        c2.execute(
+            "UPDATE ask_traces SET cited_record_uuids_json = ? WHERE id = ?",
+            (__import__("json").dumps(many_ids), prep_rank.ask_id),
+        )
+    hydrated_many = repo.get_ask_trace(prep_rank.ask_id)
+    assert len(hydrated_many.cited_records) == 1101
+    assert hydrated_many.cited_records[0].uuid == chosen_rec_uuid
+
+
+def test_ask_retrieve_elastic_dual_cap_85_15(tmp_path: Path) -> None:
+    """Verify elastic 85%/15% dual-cap between selected headings and unseen BM25/RRF records."""
+    from makulore.models import AskRetrieveRequest
+
+    repo, _ = _setup_repo(tmp_path)
+    t_main = repo.create_title(TitleCreate(folder_path="eng", name="Gateway"))
+    t_other = repo.create_title(TitleCreate(folder_path="eng", name="Notes"))
+    src = repo.create_source(
+        source_type="file", title="Gateway Spec", original_filename="gw.md", ingested_by="alice"
+    )
+
+    entries: list[CommitEntryPayload] = []
+    # 25 structural records under selected heading ('Selected') + 2 under small heading ('Tiny')
+    for i in range(25):
+        entries.append(
+            CommitEntryPayload(
+                title_ref=t_main.id,
+                heading_path=["Selected"],
+                content_md=f"Selected gateway timeout rule #{i}.",
+                source_uuid=src.uuid,
+            )
+        )
+    for i in range(2):
+        entries.append(
+            CommitEntryPayload(
+                title_ref=t_main.id,
+                heading_path=["Tiny"],
+                content_md=f"Tiny baseline note #{i}.",
+                source_uuid=src.uuid,
+            )
+        )
+    # 10 unseen records under another Title mentioning the question keyword ('zephyrflag')
+    for i in range(10):
+        entries.append(
+            CommitEntryPayload(
+                title_ref=t_other.id,
+                heading_path=["Misc"],
+                content_md=f"Unseen operational quirk #{i} involving zephyrflag.",
+                source_uuid=src.uuid,
+            )
+        )
+
+    commit, _ = repo.commit_ingestion(
+        CommitRequest(primary_source_uuid=src.uuid, entries=entries),
+        ingested_by="alice",
+    )
+    selected_uuids = {r.uuid for r in commit.created_records[:25]}
+    tiny_uuids = {r.uuid for r in commit.created_records[25:27]}
+    unseen_uuids = {r.uuid for r in commit.created_records[27:]}
+
+    selected_hid = commit.created_records[0].heading_id
+    tiny_hid = commit.created_records[25].heading_id
+
+    # 1. Both groups oversized (25 structural, 10 unseen BM25, cap=20 -> 17 (85%) + 3 (15%))
+    prep1 = repo.ask_prepare("How does zephyrflag affect timeout?", asked_by="alice")
+    ret1 = repo.ask_retrieve(
+        AskRetrieveRequest(ask_id=prep1.ask_id, heading_ids=[selected_hid], record_quota=20),
+        actor="alice",
+    )
+    assert len(ret1.records) == 20
+    assert ret1.record_quota == 20
+    assert ret1.total_matching_records == 35
+    assert ret1.records_truncated is True
+    got1_s = [r for r in ret1.records if r.uuid in selected_uuids]
+    got1_b = [r for r in ret1.records if r.uuid in unseen_uuids]
+    assert len(got1_s) == 17
+    assert len(got1_b) == 3
+    assert all("bm25" in r.matched_by for r in got1_b)
+
+    # 2. Headings oversized (25), unseen BM25 empty (0), cap=20 -> boundary shifts right (20 structural)
+    prep2 = repo.ask_prepare("completelyunmatchedtokenxyz", asked_by="alice")
+    ret2 = repo.ask_retrieve(
+        AskRetrieveRequest(ask_id=prep2.ask_id, heading_ids=[selected_hid], record_quota=20),
+        actor="alice",
+    )
+    assert len(ret2.records) == 20
+    assert ret2.total_matching_records == 25
+    assert ret2.records_truncated is True
+    assert all(r.uuid in selected_uuids for r in ret2.records)
+
+    # 3. Headings small (2), unseen BM25 oversized (10), cap=10 -> boundary shifts left (2 structural + 8 BM25)
+    prep3 = repo.ask_prepare("How does zephyrflag work?", asked_by="alice")
+    ret3 = repo.ask_retrieve(
+        AskRetrieveRequest(ask_id=prep3.ask_id, heading_ids=[tiny_hid], record_quota=10),
+        actor="alice",
+    )
+    assert len(ret3.records) == 10
+    assert ret3.total_matching_records == 12
+    assert ret3.records_truncated is True
+    assert {r.uuid for r in ret3.records[:2]} == tiny_uuids
+    assert all(r.uuid in unseen_uuids and "bm25" in r.matched_by for r in ret3.records[2:])
+
+    # 4. Both groups under cap (2 structural + 10 unseen, cap=20 -> all 12 returned, truncated=False)
+    ret4 = repo.ask_retrieve(
+        AskRetrieveRequest(ask_id=prep3.ask_id, heading_ids=[tiny_hid], record_quota=20),
+        actor="alice",
+    )
+    assert len(ret4.records) == 12
+    assert ret4.records_truncated is False
+    assert {r.uuid for r in ret4.records} == (tiny_uuids | unseen_uuids)
+
+
+def test_audit_regression_repository_and_renderer(tmp_path: Path) -> None:
+    """Verify FTS atomic migration, source propagation, implicit folders, archived supersedes, active BM25, and anchors."""
+    from makulore.markdown_sync.renderer import compute_heading_anchors, render_markdown_to_html
+    from makulore.models import (
+        FolderUpsert,
+        HeadingNode,
+        IngestionAttachmentSpec,
+        IngestionPlan,
+        IngestionPlanEntry,
+        IngestionSourceSpec,
+        RecordSummary,
+        TitleUpdate,
+    )
+
+    db = Database(tmp_path / "audit.sqlite3")
+    db.initialize()
+    repo = MakuloreRepository(db)
+
+    # 1. Legacy heading_path UNINDEXED FTS schema migrates atomically inside transaction
+    with db.connection() as conn:
+        conn.execute("DROP TABLE search_index")
+        conn.execute(
+            """
+            CREATE VIRTUAL TABLE search_index USING fts5(
+                entity_type UNINDEXED,
+                entity_id UNINDEXED,
+                title_id UNINDEXED,
+                heading_path UNINDEXED,
+                body,
+                metadata,
+                tokenize = 'unicode61'
+            )
+            """
+        )
+    repo.rebuild_fts()
+    with db.readonly() as conn:
+        sql_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'search_index'"
+        ).fetchone()
+    assert sql_row is not None
+    assert "heading_path UNINDEXED" not in str(sql_row["sql"])
+
+    # 2. Implicit parent folder of an empty explicit subfolder appears in list_folders and succeeds in get_folder
+    repo.upsert_folder(FolderUpsert(path="parent-dir/leaf-dir", description="Leaf"))
+    folder_paths = [f.path for f in repo.list_folders()]
+    assert "parent-dir" in folder_paths
+    assert "parent-dir/leaf-dir" in folder_paths
+    parent_detail = repo.get_folder("parent-dir")
+    assert parent_detail.path == "parent-dir"
+
+    # 3. update_source_content with changed filename/source_type propagates affected_title_ids & updates record FTS
+    t_active = repo.create_title(TitleCreate(folder_path="eng", name="Runbook"))
+    src = repo.create_source(
+        source_type="url",
+        title="Deployment Guide",
+        canonical_url="https://example.com/guide",
+        parsed_markdown="Original guide",
+        ingested_by="alice",
+    )
+    commit_res, _ = repo.commit_ingestion(
+        CommitRequest(
+            primary_source_uuid=src.uuid,
+            entries=[
+                CommitEntryPayload(
+                    title_ref=t_active.id,
+                    heading_path=["Deploy"],
+                    content_md="Use token deployment steps.",
+                    source_uuid=src.uuid,
+                )
+            ],
+        ),
+        ingested_by="alice",
+    )
+    rec_uuid = commit_res.created_records[0].uuid
+    _, _, affected = repo.update_source_content(
+        src.uuid,
+        source_type="file",
+        original_filename="updated_guide_unique_name.pdf",
+        stored_relpath=f"{src.uuid}/updated_guide_unique_name.pdf",
+    )
+    assert t_active.id in affected
+    hits = repo.search("updated_guide_unique_name", entity_type="record")
+    assert any(h.entity_id == rec_uuid for h in hits)
+
+    # 4. Archived Title record cannot be targeted by supersedes_uuid in validate_plan or commit_ingestion
+    t_arch = repo.create_title(TitleCreate(folder_path="eng", name="OldSpec"))
+    arch_commit, _ = repo.commit_ingestion(
+        CommitRequest(
+            primary_source_uuid=src.uuid,
+            entries=[
+                CommitEntryPayload(
+                    title_ref=t_arch.id,
+                    heading_path=["Legacy"],
+                    content_md="Old spec content",
+                    source_uuid=src.uuid,
+                )
+            ],
+        ),
+        ingested_by="alice",
+    )
+    arch_rec_uuid = arch_commit.created_records[0].uuid
+    repo.update_title(t_arch.id, TitleUpdate(status="archived"), actor="alice")
+
+    bad_plan = IngestionPlan(
+        source=IngestionSourceSpec(
+            source_type="url",
+            title="New Guide",
+            canonical_url="https://example.com/new",
+            attachments=[],
+        ),
+        entries=[
+            IngestionPlanEntry(
+                title_ref=t_active.id,
+                heading_path=["Deploy"],
+                content_md="Updated rule",
+                supersedes_uuid=arch_rec_uuid,
+            )
+        ],
+    )
+    report = repo.validate_plan(bad_plan)
+    assert report.valid is False
+    assert any("archived" in err.lower() for err in report.errors)
+    with pytest.raises(ConflictError, match="archived"):
+        repo.commit_ingestion(
+            CommitRequest(
+                primary_source_uuid=src.uuid,
+                entries=[
+                    CommitEntryPayload(
+                        title_ref=t_active.id,
+                        heading_path=["Deploy"],
+                        content_md="Updated rule",
+                        supersedes_uuid=arch_rec_uuid,
+                        source_uuid=src.uuid,
+                    )
+                ],
+            ),
+            ingested_by="alice",
+        )
+
+    # 5. ask_prepare ignores stale inactive FTS record entries
+    with db.connection() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO search_index (entity_type, entity_id, title_id, heading_path, body, metadata)
+            VALUES ('record', ?, ?, 'Legacy', 'staleghostkeyword', 'meta')
+            """,
+            (arch_rec_uuid, t_arch.id),
+        )
+        conn.execute(
+            "INSERT INTO search_index_map (entity_type, entity_id, title_id, fts_rowid) VALUES ('record', ?, ?, ?)",
+            (arch_rec_uuid, t_arch.id, int(cur.lastrowid)),
+        )
+    prep = repo.ask_prepare("staleghostkeyword", asked_by="alice")
+    assert arch_rec_uuid not in prep.bm25_record_uuids
+
+    # 6. compute_heading_anchors fallback matches render_markdown_to_html for inline Markdown & skips inactive headings
+    md_doc = "# Title\n\n## `API` & **Auth**\n\nBody\n"
+    rendered = render_markdown_to_html(md_doc, strip_yaml_frontmatter=False)
+    active_rec = RecordSummary(
+        uuid="r1",
+        title_id="t1",
+        heading_id="h_active",
+        heading_path=["`API` & **Auth**"],
+        source_id="s1",
+        source_title="Src",
+        source_type="url",
+        content_md="Body",
+        status="active",
+        ingested_by="alice",
+        created_at="2026-01-01T00:00:00Z",
+        updated_at="2026-01-01T00:00:00Z",
+    )
+    h_empty = HeadingNode(
+        id="h_empty",
+        title_id="t1",
+        name="`API` & **Auth**",
+        path=["`API` & **Auth**"],
+        level=2,
+        sort_order=0,
+        created_at="2026-01-01T00:00:00Z",
+        records=[],
+    )
+    h_active = HeadingNode(
+        id="h_active",
+        title_id="t1",
+        name="`API` & **Auth**",
+        path=["`API` & **Auth**"],
+        level=2,
+        sort_order=1,
+        created_at="2026-01-01T00:00:00Z",
+        records=[active_rec],
+    )
+    anchors_with_html = compute_heading_anchors("Title", [h_empty, h_active], rendered_html=rendered)
+    anchors_fallback = compute_heading_anchors("Title", [h_empty, h_active])
+    assert anchors_fallback["h_active"] == anchors_with_html["h_active"]
+    assert "h_empty" not in anchors_fallback
+
+    # Unused import guard check
+    _ = IngestionAttachmentSpec

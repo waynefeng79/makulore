@@ -1,0 +1,123 @@
+{% extends "base.html" %}
+{% import "_manage_assets.html" as ui %}
+{% block global_flash %}{% endblock %}
+{% block content %}
+<div class="card">
+  <div class="manage-header">
+    <h1 style="margin:0;">Manage Sources</h1>
+    <div class="manage-toolbar">
+      <div class="filter-box">
+        <span class="filter-icon">{{ ui.icon_search() }}</span>
+        <input
+          class="filter-input"
+          type="search"
+          value="{{ filter_q | default('') }}"
+          placeholder="Filter by title, filename, URL, or user..."
+          aria-label="Filter sources"
+          oninput="filterManageTable(this)"
+        >
+      </div>
+    </div>
+  </div>
+
+  {{ ui.flash_messages(msg, error) }}
+
+  {% if sources %}
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Source</th>
+          <th>Type</th>
+          <th>Ingested</th>
+          <th>Records</th>
+          <th style="text-align:right;">Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for s in sources %}
+          <tr
+            class="data-row"
+            data-filter="{{ s.title }} {{ s.original_filename or '' }} {{ s.canonical_url or '' }} {{ s.ingested_by }} {{ s.source_type }}"
+            data-quick-id="quick-source-{{ loop.index }}"
+          >
+            <td>
+              <div><a href="/sources/{{ s.uuid }}"><strong>{{ s.title }}</strong></a></div>
+              <div style="font-size:0.8rem;color:var(--muted);">
+                {% if s.original_filename %}
+                  <code>{{ s.original_filename }}</code> ({{ s.size_bytes }} bytes)
+                {% elif s.canonical_url %}
+                  <code>{{ s.canonical_url }}</code>
+                {% else %}
+                  <code>{{ s.uuid[:8] }}</code>
+                {% endif %}
+                · <code>{{ s.uuid[:8] }}</code>
+              </div>
+            </td>
+            <td><span class="badge">{{ s.source_type }}</span></td>
+            <td style="font-size:0.86rem;color:var(--muted);">
+              {{ s.ingested_by }}<br>{{ s.created_at[:10] }}
+            </td>
+            <td><span class="badge">{{ s.record_count }}</span></td>
+            <td style="white-space:nowrap;text-align:right;">
+              <div class="row-actions">
+                {% if s.source_type == 'file' and s.stored_relpath %}
+                  <a class="icon-btn" href="/sources/{{ s.uuid }}/raw?download=1" title="Download original file" aria-label="Download original file">
+                    {{ ui.icon_download() }}
+                  </a>
+                {% elif s.canonical_url and is_safe_http_url(s.canonical_url) %}
+                  <a class="icon-btn" href="{{ s.canonical_url }}" target="_blank" rel="noopener noreferrer" title="Open source URL" aria-label="Open source URL">
+                    {{ ui.icon_external() }}
+                  </a>
+                {% endif %}
+                {% if user and user.role == 'admin' %}
+                  <button
+                    class="icon-btn"
+                    type="button"
+                    title="Rename source"
+                    aria-label="Rename source"
+                    onclick="toggleQuickAdd('quick-source-{{ loop.index }}')"
+                  >
+                    {{ ui.icon_pencil() }}
+                  </button>
+                  <form
+                    action="/manage/sources/{{ s.uuid }}/delete"
+                    method="post"
+                    data-confirm="Delete source {{ s.title }} and its {{ s.record_count }} record(s)?"
+                  >
+                    <button class="icon-btn icon-btn-danger" type="submit" title="Delete source" aria-label="Delete source">
+                      {{ ui.icon_trash() }}
+                    </button>
+                  </form>
+                {% endif %}
+              </div>
+            </td>
+          </tr>
+          {% if user and user.role == 'admin' %}
+            <tr id="quick-source-{{ loop.index }}" class="quick-add-row" hidden>
+              <td colspan="5">
+                <form class="quick-add-form" action="/manage/sources/{{ s.uuid }}/edit" method="post">
+                  <span class="quick-add-label">Rename source</span>
+                  <input class="quick-add-input" type="text" name="title" value="{{ s.title }}" required>
+                  <button class="icon-btn icon-btn-success" type="submit" title="Save title" aria-label="Save title">
+                    {{ ui.icon_check() }}
+                  </button>
+                  <button class="icon-btn" type="button" title="Cancel" aria-label="Cancel" onclick="closeQuickAdd('quick-source-{{ loop.index }}')">
+                    {{ ui.icon_x() }}
+                  </button>
+                </form>
+              </td>
+            </tr>
+          {% endif %}
+        {% endfor %}
+        <tr class="no-filter-matches" hidden>
+          <td colspan="5" style="color:var(--muted);text-align:center;padding:1rem;">
+            No matching sources.
+          </td>
+        </tr>
+      </tbody>
+    </table>
+  {% else %}
+    <p style="color:var(--muted);margin-top:0.5rem;">{% if filter_q %}No sources match "{{ filter_q }}".{% else %}No sources ingested yet.{% endif %}</p>
+  {% endif %}
+</div>
+{% endblock %}

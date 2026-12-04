@@ -1,2 +1,71 @@
-# makulore
-Repository intelligence for coding agents
+# Makulore
+
+**Makulore** is a shared engineering knowledge base designed for coding-agent-driven ingestion and browser-based team browsing.
+
+## Key Capabilities
+
+- **Thin Server + SQLite Single Source of Truth**: FastAPI + SQLite (`WAL` + `FTS5`) stores Sources, Folders, Titles, nested Headings, UUID-tracked Records, and a per-Title/per-Record Curation History diff audit log, with role-based access control (`reader`, `author`, `admin`).
+- **One-Way Markdown Folder Tree & Archiving**: Every active Title maps to `<data_dir>/kb/<folder_path>/<slug>.md` and is regenerated automatically from SQLite on every mutation, then rendered as HTML in the Web UI with clickable Source links and drag-and-drop TOC heading organization. Titles can also be archived (hiding them from sidebar/search/ingestion and removing `.md` files) and restored losslessly.
+- **Multi-Format Local, Clipboard, Outlook & Web Ingestion**: Supports `.msg`, `.eml` (with attachment extraction as linked child Sources), Classic Outlook COM (`outlook`), Teams/rich-HTML clipboard (`clipboard`), raw text (`- --text`), `.pdf`, `.docx`, `.xlsx`, `.pptx`, `.txt`, `.md`, `.json`, plus JIRA, Confluence, and generic web URLs (built-in fetchers or agent-fetched stdin mode).
+- **Coding-Agent-Driven Two-Stage Ingestion & Heading-First Q&A**: No LLM keys required on the server (with optional client-side Stage 1 triage via `jev` or `google`). Coding agents use `makulore` CLI or `makulore mcp` + the bundled skills (`makulore-ingest` for ingestion and `makulore-ask` for traced Q&A with user feedback).
+
+## Quickstart: Localhost Server
+
+### Native Python
+
+```bash
+uv sync --extra dev
+uv run makulore serve --host 127.0.0.1 --port 8000 --auth-mode trusted
+```
+
+In `token` mode (default when `--auth-mode` is omitted), first boot prints the initial `admin` username, password, and API token. Open `http://127.0.0.1:8000` in your browser.
+
+### Local Docker
+
+```bash
+cp .env.example .env
+# Optional: set MAKULORE_BIND_HOST=127.0.0.1 in .env for localhost-only
+docker compose up --build -d
+docker compose logs makulore   # shows generated admin credentials if left blank
+```
+
+## Quickstart: Dedicated Team Server (Docker)
+
+1. Copy `.env.example` to `.env` and set strong `MAKULORE_ADMIN_PASSWORD`, `MAKULORE_ADMIN_TOKEN`, `MAKULORE_SECRET_KEY`, and `MAKULORE_AUTH_MODE=token` (with `MAKULORE_BIND_HOST=127.0.0.1` behind Caddy/Nginx HTTPS).
+2. Start the server:
+   ```bash
+   docker compose up --build -d
+   ```
+
+See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for reverse-proxy (Caddy/Nginx), `systemd`, backup, and server environment variable details.
+
+## Client Workstation & Coding Agent Setup
+
+Each engineer installs `makulore` on `PATH`, points it at the localhost or team server, and installs the skills and MCP server:
+
+1. **Install CLI onto `PATH`** (`uv tool install` works from any folder without activating `.venv`):
+   ```bash
+   uv tool install -e /path/to/makulore
+   uv tool update-shell
+   ```
+2. **Configure server URL & token** (saved to `~/.makulore/config.toml`, or override via `MAKULORE_SERVER_URL` and `MAKULORE_TOKEN` env vars):
+   ```bash
+   makulore config set --server https://kb.example.com --token "<your-token>"
+   # Or for localhost trusted mode:
+   makulore config set --server http://127.0.0.1:8000 --user "<your-name>"
+   ```
+3. **Install the coding-agent skills** (`makulore-ingest` and `makulore-ask`; supports Antigravity, Claude Code, GitHub Copilot, Codex, and Cursor):
+   ```bash
+   makulore skill install
+   ```
+   Useful flags: `--skill all|ingest|ask`, `--agent antigravity|claude|copilot|codex|cursor|agents|all`, `--scope global|project`, `--link`, `--force`. You can inspect a bundled path anytime via `makulore skill path --skill ingest|ask`.
+4. **Install the MCP Server (recommended for low-latency agent Q&A)**:
+   ```bash
+   makulore mcp install
+   ```
+   Safely merges the `makulore` stdio entry (without overwriting sibling servers) into Antigravity, Copilot, Claude Code, Cursor, and Codex by default (plus VS Code via `--agent vscode`, `--scope global|project`, `--command`, `--force`, and `makulore mcp uninstall`). Bare `makulore mcp` starts the stdio server.
+
+## Documentation
+
+- **Deployment, `PATH`, Env Vars & Agent Setup**: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
+- **Design Specification**: [docs/DESIGN.md](docs/DESIGN.md)

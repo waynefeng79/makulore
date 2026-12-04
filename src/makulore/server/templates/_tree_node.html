@@ -1,0 +1,112 @@
+{% import "_manage_assets.html" as ui %}
+<li>
+  {% if node.kind == 'folder' %}
+    {% set fid = tree_node_id(node.path) %}
+    <details class="tree-folder" open>
+      <summary class="tree-row" title="{{ node.description }}">
+        <span class="tree-folder-label">
+          <span class="tree-type-icon tree-type-folder">{{ ui.icon_folder(14) }}</span>
+          <span>{{ node.name }}</span>
+          {% if node.has_system_prompt %}
+            <span class="badge" style="font-size:0.65rem;" title="Shared folder prompt">prompt</span>
+          {% endif %}
+        </span>
+        {% if user and user.role == 'admin' %}
+          <span class="tree-actions" onclick="event.stopPropagation();">
+            <button
+              class="tree-icon-btn"
+              type="button"
+              title="Add subfolder in {{ node.path or '(root)' }}"
+              aria-label="Add subfolder"
+              onclick="event.preventDefault(); event.stopPropagation(); toggleTreeQuick('tree-qf-{{ fid }}');"
+            >{{ ui.icon_folder_plus(13) }}</button>
+            <button
+              class="tree-icon-btn"
+              type="button"
+              title="Add title in {{ node.path or '(root)' }}"
+              aria-label="Add title in this folder"
+              onclick="event.preventDefault(); event.stopPropagation(); toggleTreeQuick('tree-qt-{{ fid }}');"
+            >{{ ui.icon_file_plus(13) }}</button>
+            <a
+              class="tree-icon-btn"
+              href="/manage/folders/edit?path={{ node.path | urlencode }}"
+              title="Edit folder"
+              aria-label="Edit folder"
+              onclick="event.stopPropagation();"
+            >{{ ui.icon_pencil(13) }}</a>
+            {% if node.path and node.title_count == 0 %}
+              <form action="/manage/folders/delete" method="post" data-confirm="Delete empty folder {{ node.path }}?">
+                <input type="hidden" name="path" value="{{ node.path }}">
+                <input type="hidden" name="return_to" value="{{ current_url_path }}">
+                <button
+                  class="tree-icon-btn danger"
+                  type="submit"
+                  title="Delete empty folder"
+                  aria-label="Delete empty folder"
+                  onclick="event.stopPropagation();"
+                >{{ ui.icon_trash(13) }}</button>
+              </form>
+            {% endif %}
+          </span>
+        {% endif %}
+      </summary>
+      <ul class="tree-list">
+        {% if user and user.role == 'admin' %}
+          <li id="tree-qf-{{ fid }}" class="tree-quick-item" hidden>
+            {{ ui.tree_quick_form('/manage/folders/quick', 'parent_path', node.path, current_url_path, 'Subfolder name...', 'Create subfolder', 'tree-qf-' ~ fid) }}
+          </li>
+          <li id="tree-qt-{{ fid }}" class="tree-quick-item" hidden>
+            {{ ui.tree_quick_form('/manage/titles/quick', 'folder_path', node.path, current_url_path, 'Title name...', 'Create title', 'tree-qt-' ~ fid) }}
+          </li>
+        {% endif %}
+        {% if not node.path and not node.children %}
+          <li style="font-size:0.8rem;color:var(--muted);padding:0.15rem 0.25rem;">No folders or titles yet.</li>
+        {% endif %}
+        {% for child in node.children %}
+          {% with node=child %}
+            {% include "_tree_node.html" %}
+          {% endwith %}
+        {% endfor %}
+      </ul>
+    </details>
+  {% else %}
+    <div class="tree-row {% if active_path == node.path %}active-row{% endif %}">
+      <a class="tree-title-link {% if active_path == node.path %}active{% endif %}" href="/kb/{{ node.path }}">
+        <span class="tree-type-icon tree-type-title">{{ ui.icon_file_text(14) }}</span>
+        <span class="tree-title-name">{{ node.name }}</span>
+        <span class="badge">{{ node.record_count }}</span>
+      </a>
+      {% if user and user.role == 'admin' %}
+        <span class="tree-actions">
+          <button
+            class="tree-icon-btn"
+            type="button"
+            title="Add title in {{ node.folder_path if node.folder_path else '(root)' }}"
+            aria-label="Add title in same folder"
+            onclick="toggleTreeQuick('tree-sib-{{ node.title_id }}');"
+          >{{ ui.icon_file_plus(13) }}</button>
+          <a
+            class="tree-icon-btn"
+            href="/manage/titles/{{ node.title_id }}/edit"
+            title="Edit title"
+            aria-label="Edit title"
+          >{{ ui.icon_pencil(13) }}</a>
+          <form action="/manage/titles/{{ node.title_id }}/delete" method="post" data-confirm="Delete title {{ node.name }} and all its records?">
+            <input type="hidden" name="return_to" value="{{ current_url_path }}">
+            <button
+              class="tree-icon-btn danger"
+              type="submit"
+              title="Delete title"
+              aria-label="Delete title"
+            >{{ ui.icon_trash(13) }}</button>
+          </form>
+        </span>
+      {% endif %}
+    </div>
+    {% if user and user.role == 'admin' %}
+      <div id="tree-sib-{{ node.title_id }}" class="tree-quick-item" hidden>
+        {{ ui.tree_quick_form('/manage/titles/quick', 'folder_path', node.folder_path, current_url_path, 'Sibling title name...', 'Create sibling title', 'tree-sib-' ~ node.title_id) }}
+      </div>
+    {% endif %}
+  {% endif %}
+</li>

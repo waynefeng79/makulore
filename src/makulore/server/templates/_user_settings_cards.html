@@ -1,0 +1,186 @@
+{% import "_manage_assets.html" as ui %}
+{% macro user_settings_cards(
+  target_user,
+  tokens,
+  page_heading,
+  profile_action,
+  password_action,
+  token_create_action,
+  revoke_action_prefix,
+  revoke_return_to='',
+  allow_role_edit=False,
+  require_current_password=True,
+  back_url='',
+  msg='',
+  error='',
+  new_token='',
+  new_token_id=''
+) %}
+<div class="card">
+  <div class="manage-header">
+    <div>
+      <h1 style="margin:0;">{{ page_heading }}</h1>
+      <div style="color:var(--muted);font-size:0.82rem;margin-top:0.2rem;">
+        Username: <code>{{ target_user.username }}</code> · Role: <span class="badge">{{ target_user.role }}</span>
+      </div>
+    </div>
+    {% if back_url %}
+      <a class="btn" href="{{ back_url }}">Back to Users</a>
+    {% endif %}
+  </div>
+
+  {{ ui.flash_messages(msg, error) }}
+
+  <h2>Profile{% if allow_role_edit %} &amp; Role{% endif %}</h2>
+  <form action="{{ profile_action }}" method="post">
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:0.75rem;">
+      <div class="form-group">
+        <label>Display Name</label>
+        <input type="text" name="display_name" required value="{{ target_user.display_name }}">
+      </div>
+      <div class="form-group">
+        <label>Email</label>
+        <input type="email" name="email" value="{{ target_user.email }}">
+      </div>
+      {% if allow_role_edit %}
+        <div class="form-group">
+          <label>Role</label>
+          <select name="role">
+            <option value="reader" {% if target_user.role == 'reader' %}selected{% endif %}>reader</option>
+            <option value="author" {% if target_user.role == 'author' %}selected{% endif %}>author</option>
+            <option value="admin" {% if target_user.role == 'admin' %}selected{% endif %}>admin</option>
+          </select>
+        </div>
+      {% endif %}
+    </div>
+    <button class="btn btn-primary" type="submit">Save Profile</button>
+  </form>
+</div>
+
+<div class="card">
+  <h2 style="margin-top:0;">{% if require_current_password %}Change Password{% else %}Set / Reset Password{% endif %}</h2>
+  <form action="{{ password_action }}" method="post">
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:0.75rem;">
+      {% if require_current_password %}
+        <div class="form-group">
+          <label>Current Password (blank if unset)</label>
+          <input type="password" name="current_password" autocomplete="current-password">
+        </div>
+      {% endif %}
+      <div class="form-group">
+        <label>New Password</label>
+        <input type="password" name="new_password" required autocomplete="new-password" placeholder="New password">
+      </div>
+      {% if require_current_password %}
+        <div class="form-group">
+          <label>Confirm New Password</label>
+          <input type="password" name="confirm_password" required autocomplete="new-password">
+        </div>
+      {% endif %}
+    </div>
+    <button class="btn btn-primary" type="submit">Update Password</button>
+  </form>
+</div>
+
+<div class="card" id="api-tokens">
+  <div class="manage-header">
+    <h2 style="margin:0;">API Tokens ({{ tokens | length }})</h2>
+    <form action="{{ token_create_action }}" method="post" class="manage-toolbar" style="margin:0;">
+      <input
+        class="filter-input"
+        style="padding:0 0.7rem;min-width:180px;"
+        type="text"
+        name="name"
+        value="cli-token"
+        required
+        placeholder="Token label..."
+        aria-label="Token label"
+      >
+      <button class="icon-btn icon-btn-lg icon-btn-primary" type="submit" title="Generate Token" aria-label="Generate Token">
+        {{ ui.icon_plus(18) }}
+      </button>
+    </form>
+  </div>
+
+  {% if new_token %}
+    <div class="alert-ok">
+      <div><strong>New API Token (copy now, shown only once):</strong></div>
+      <div class="token-banner-row">
+        <code class="token-full">{{ new_token }}</code>
+        <button
+          class="icon-btn"
+          type="button"
+          title="Copy full token"
+          aria-label="Copy new token"
+          data-copy-text="{{ new_token }}"
+          onclick="copyTokenText(this)"
+        >
+          <span class="icon-copy">{{ ui.icon_copy() }}</span>
+          <span class="icon-check">{{ ui.icon_check() }}</span>
+        </button>
+      </div>
+    </div>
+  {% endif %}
+
+  {% if tokens %}
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Token</th>
+          <th>Created</th>
+          <th>Last Used</th>
+          <th style="text-align:right;">Action</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for tok in tokens %}
+          {% set is_new = new_token and new_token_id and tok.id == new_token_id %}
+          <tr class="data-row">
+            <td>
+              {{ tok.name }}
+              {% if is_new %}<span class="badge badge-active">new</span>{% endif %}
+            </td>
+            <td>
+              {% if is_new %}
+                <code class="token-full">{{ new_token }}</code>
+              {% else %}
+                <code>{{ tok.token_prefix }}...</code>
+              {% endif %}
+            </td>
+            <td>{{ tok.created_at }}</td>
+            <td>{{ tok.last_used_at or 'never' }}</td>
+            <td style="text-align:right;">
+              <div class="row-actions">
+                {% if is_new %}
+                  <button
+                    class="icon-btn"
+                    type="button"
+                    title="Copy full token"
+                    aria-label="Copy token"
+                    data-copy-text="{{ new_token }}"
+                    onclick="copyTokenText(this)"
+                  >
+                    <span class="icon-copy">{{ ui.icon_copy() }}</span>
+                    <span class="icon-check">{{ ui.icon_check() }}</span>
+                  </button>
+                {% endif %}
+                <form action="{{ revoke_action_prefix }}/{{ tok.id }}/revoke" method="post" data-confirm="Revoke API token {{ tok.name }}?">
+                  {% if revoke_return_to %}
+                    <input type="hidden" name="return_to" value="{{ revoke_return_to }}">
+                  {% endif %}
+                  <button class="icon-btn icon-btn-danger" type="submit" title="Revoke token" aria-label="Revoke token">
+                    {{ ui.icon_trash() }}
+                  </button>
+                </form>
+              </div>
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p style="color:var(--muted);margin-top:0.5rem;">No API tokens created yet.</p>
+  {% endif %}
+</div>
+{% endmacro %}

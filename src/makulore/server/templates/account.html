@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% import "_manage_assets.html" as ui %}
+{% from "_user_settings_cards.html" import user_settings_cards %}
+{% block global_flash %}{% endblock %}
+{% block content %}
+{% if is_trusted %}
+<div class="card">
+  {{ ui.flash_messages(msg, error) }}
+  <div class="manage-header">
+    <div>
+      <h1 style="margin:0;">My Account</h1>
+      <div style="color:var(--muted);font-size:0.82rem;margin-top:0.2rem;">
+        Username: <code>{{ user.username }}</code> · Role: <span class="badge">{{ user.role }}</span>
+      </div>
+    </div>
+  </div>
+  <p style="color:var(--muted);margin:0;">
+    Server is running in <strong>trusted</strong> mode. Profiles, passwords, and API tokens are disabled because authentication is bypassed.
+  </p>
+</div>
+{% else %}
+{{ user_settings_cards(
+  target_user=user,
+  tokens=tokens,
+  page_heading='My Account',
+  profile_action='/account/profile',
+  password_action='/account/password',
+  token_create_action='/account/tokens',
+  revoke_action_prefix='/account/tokens',
+  allow_role_edit=False,
+  require_current_password=True,
+  msg=msg,
+  error=error,
+  new_token=new_token,
+  new_token_id=new_token_id
+) }}
+{% endif %}
+{% endblock %}

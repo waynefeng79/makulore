@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h1 style="margin-top:0;">{% if title_obj %}Edit Title: {{ title_obj.name }}{% else %}Create New Title{% endif %}</h1>
+  {% if error %}
+    <div class="alert-error">{{ error }}</div>
+  {% endif %}
+  <form action="{% if title_obj %}/manage/titles/{{ title_obj.id }}/edit{% else %}/manage/titles/new{% endif %}" method="post">
+    <div class="form-group">
+      <label>Title Name</label>
+      <input type="text" name="name" required value="{{ title_obj.name if title_obj else '' }}" placeholder="e.g., Auth Service Architecture">
+    </div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:0.75rem;">
+      <div class="form-group">
+        <label>Folder Path (optional, slash-separated)</label>
+        <input type="text" name="folder_path" value="{{ title_obj.folder_path if title_obj else '' }}" placeholder="e.g., platform/backend">
+      </div>
+      <div class="form-group">
+        <label>Slug (optional, auto-derived from name)</label>
+        <input type="text" name="slug" value="{{ title_obj.slug if title_obj else '' }}" placeholder="e.g., auth-service">
+      </div>
+    </div>
+    <div class="form-group">
+      <label>Description (used by Stage 1 LLM routing)</label>
+      <textarea name="description" rows="3" placeholder="What belongs in this Title?">{{ title_obj.description if title_obj else '' }}</textarea>
+    </div>
+    <div class="form-group">
+      <label>System Prompt (used by Stage 2 extraction)</label>
+      <textarea name="system_prompt" rows="6" placeholder="Specific instructions on what facts to extract, formatting preferences, and heading conventions...">{{ title_obj.system_prompt if title_obj else '' }}</textarea>
+    </div>
+    {% if title_obj %}
+      <div class="form-group">
+        <label>Status</label>
+        <select name="status_val">
+          <option value="active" {% if title_obj.status == 'active' %}selected{% endif %}>active</option>
+          <option value="archived" {% if title_obj.status == 'archived' %}selected{% endif %}>archived (hidden from sidebar, search &amp; ingestion)</option>
+        </select>
+      </div>
+    {% endif %}
+    <div style="display:flex;gap:0.5rem;">
+      <button class="btn btn-primary" type="submit">{% if title_obj %}Save Changes{% else %}Create Title{% endif %}</button>
+      <a class="btn" href="/manage/titles">Cancel</a>
+    </div>
+  </form>
+</div>
+{% endblock %}

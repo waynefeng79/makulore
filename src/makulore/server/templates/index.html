@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="stats-grid">
+  <div class="stat-card">
+    <div class="stat-value">{{ stats.titles }}</div>
+    <div class="stat-label">Titles</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-value">{{ stats.headings }}</div>
+    <div class="stat-label">Headings</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-value">{{ stats.records }}</div>
+    <div class="stat-label">Active Records</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-value">{{ stats.sources }}</div>
+    <div class="stat-label">Sources</div>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Recent Knowledge Records</h2>
+  {% if recent_records %}
+    {% for rec in recent_records %}
+      <div class="record-card">
+        <div>
+          <strong><a href="/kb/{{ rec.title_full_path }}#rec-{{ rec.uuid }}">{{ rec.title_name }}</a></strong>
+          {% if rec.heading_path %} &rsaquo; {{ rec.heading_path | join(' › ') }}{% endif %}
+        </div>
+        <div class="wiki-body" style="margin-top:0.35rem;">{{ render_md(rec.content_md) | safe }}</div>
+        <div class="record-meta">
+          <span>Source: <a href="/sources/{{ rec.source_id }}">{{ rec.source_title }}</a></span>
+          <span>By {{ rec.ingested_by }} · {{ rec.created_at[:10] }}</span>
+        </div>
+      </div>
+    {% endfor %}
+  {% else %}
+    <p style="color:var(--muted);">No records ingested yet. Create a Title and ingest documents via your coding agent or <code>makulore</code> CLI.</p>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>Recent Sources</h2>
+  {% if recent_sources %}
+    <ul>
+      {% for src in recent_sources %}
+        <li>
+          <a href="/sources/{{ src.uuid }}">{{ src.title }}</a>
+          <span class="badge">{{ src.source_type }}</span>
+          <span class="badge">{{ src.record_count }} records</span>
+          <span style="color:var(--muted);font-size:0.85rem;">by {{ src.ingested_by }} · {{ src.created_at[:10] }}</span>
+        </li>
+      {% endfor %}
+    </ul>
+  {% else %}
+    <p style="color:var(--muted);">No sources uploaded yet.</p>
+  {% endif %}
+</div>
+{% endblock %}

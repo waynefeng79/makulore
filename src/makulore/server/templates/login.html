@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ page_title }}</title>
+  <link rel="stylesheet" href="/static/style.css?v=18">
+</head>
+<body>
+  <main style="max-width:420px;margin:4rem auto;padding:0 1rem;">
+    <div class="card">
+      <h1 style="margin-top:0;">Sign in to Makulore</h1>
+      {% if error %}
+        <div class="alert-error">{{ error }}</div>
+      {% endif %}
+      <form action="/login" method="post">
+        <input type="hidden" name="next" value="{{ next }}">
+        <div class="form-group">
+          <label>Username</label>
+          <input type="text" name="username" autocomplete="username">
+        </div>
+        <div class="form-group">
+          <label>Password</label>
+          <input type="password" name="password" autocomplete="current-password">
+        </div>
+        <p style="text-align:center;color:var(--muted);font-size:0.85rem;">&mdash; or &mdash;</p>
+        <div class="form-group">
+          <label>API Token</label>
+          <input type="password" name="token" placeholder="mk_...">
+        </div>
+        <button class="btn btn-primary" type="submit" style="width:100%;">Sign In</button>
+      </form>
+    </div>
+  </main>
+</body>
+</html>

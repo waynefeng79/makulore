@@ -1,0 +1,162 @@
+{% set hlevel = [2, [heading.level, 6] | min] | max %}
+{% set indent_steps = [0, heading.level - 2] | max %}
+<section style="margin-left: {{ indent_steps * 1.1 }}rem;">
+  <h{{ hlevel }} id="h-{{ heading.id }}">{{ heading.name }}</h{{ hlevel }}>
+
+  {% for rec in heading.records %}
+    <div class="record-card" id="rec-{{ rec.uuid }}">
+      <div class="wiki-body">{{ render_md(rec.content_md) | safe }}</div>
+      <div class="record-meta">
+        <span class="badge badge-{{ rec.status }}">{{ rec.status }}</span>
+        <span class="badge">{{ rec.uuid[:8] }}</span>
+        <span>
+          Source:
+          {% if rec.source_type == 'url' and rec.source_url %}
+            {% if is_safe_http_url(rec.source_url) %}
+              <a href="{{ rec.source_url }}" target="_blank" rel="noopener noreferrer">{{ rec.source_title or rec.source_url }}</a>
+            {% else %}
+              <code>{{ rec.source_title or rec.source_url }}</code>
+            {% endif %}
+            (<a href="/sources/{{ rec.source_id }}">details</a>)
+          {% else %}
+            <a href="/sources/{{ rec.source_id }}">{{ rec.source_title or rec.source_filename or rec.source_id[:8] }}</a>
+          {% endif %}
+          {% if rec.locator %} · {{ rec.locator }}{% endif %}
+        </span>
+        <span>By <strong>{{ rec.ingested_by }}</strong> · {{ rec.created_at[:10] }}</span>
+        {% if rec.superseded_by_uuid %}
+          <span>Superseded by <a href="#rec-{{ rec.superseded_by_uuid }}">{{ rec.superseded_by_uuid[:8] }}</a></span>
+        {% endif %}
+      </div>
+
+      {% if can_curate %}
+        <details style="margin-top:0.55rem;">
+          <summary style="cursor:pointer;font-size:0.82rem;color:var(--muted);">Edit / Move / Archive</summary>
+          <form action="/records/{{ rec.uuid }}/edit" method="post" style="margin-top:0.5rem;" data-record-edit-form>
+            <input type="hidden" name="active_only" value="{{ '1' if active_only else '0' }}">
+            <div class="form-group">
+              <label>Markdown Content</label>
+              <textarea name="content_md" rows="4">{{ rec.content_md }}</textarea>
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:0.5rem;">
+              <div class="form-group">
+                <label>Title</label>
+                <select name="title_id" data-lazy-titles="{{ rec.title_id }}">
+                  <option value="{{ rec.title_id }}" selected>{{ title_detail.full_path }}</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label>Heading Path (use &gt; for nested levels)</label>
+                <input type="text" name="heading_path_str" value="{{ rec.heading_path | join(' > ') }}">
+              </div>
+              <div class="form-group">
+                <label>Locator</label>
+                <input type="text" name="locator" value="{{ rec.locator }}">
+              </div>
+            </div>
+            <div style="display:flex;gap:0.5rem;align-items:center;flex-wrap:wrap;">
+              <select name="status_val" data-status-select style="width:auto;padding:0.3rem;">
+                <option value="active" {% if rec.status == 'active' %}selected{% endif %}>active</option>
+                <option value="superseded" {% if rec.status == 'superseded' %}selected{% endif %}>superseded</option>
+                <option value="archived" {% if rec.status == 'archived' %}selected{% endif %}>archived</option>
+              </select>
+              <div class="superseded-picker" data-superseded-wrap {% if rec.status != 'superseded' %}hidden{% endif %}>
+                <span class="superseded-label">Superseded by</span>
+                {% set initial_label = active_record_label_map.get(rec.superseded_by_uuid, '') if rec.superseded_by_uuid else '' %}
+                {% if rec.superseded_by_uuid and not initial_label and rec.superseded_by_uuid not in active_record_uuids %}
+                  {% set initial_label = rec.superseded_by_uuid[:8] ~ ' (current)' %}
+                {% endif %}
+                <div class="superseded-combobox" data-superseded-combobox data-record-uuid="{{ rec.uuid }}" data-current-superseded="{{ rec.superseded_by_uuid or '' }}">
+                  <input type="hidden" name="superseded_by_uuid" value="{{ rec.superseded_by_uuid or '' }}" data-superseded-value data-initial-value="{{ rec.superseded_by_uuid or '' }}">
+                  <input
+                    type="text"
+                    class="superseded-input"
+                    data-superseded-input
+                    value="{{ initial_label }}"
+                    data-initial-label="{{ initial_label }}"
+                    placeholder="— None —"
+                    autocomplete="off"
+                    role="combobox"
+                    aria-autocomplete="list"
+                    aria-expanded="false"
+                    aria-label="Superseded by"
+                  >
+                  <button
+                    type="button"
+                    class="superseded-clear"
+                    data-superseded-clear
+                    title="Clear selection"
+                    aria-label="Clear selection"
+                    {% if not rec.superseded_by_uuid %}hidden{% endif %}
+                  >&times;</button>
+                  <span class="superseded-caret" aria-hidden="true">&#9662;</span>
+                  <div class="superseded-menu" data-superseded-menu role="listbox" hidden>
+                    <button
+                      type="button"
+                      class="superseded-option{% if not rec.superseded_by_uuid %} is-selected{% endif %}"
+                      role="option"
+                      data-value=""
+                      data-label=""
+                    >— None —</button>
+                    {% if rec.superseded_by_uuid and rec.superseded_by_uuid not in active_record_uuids %}
+                      <button
+                        type="button"
+                        class="superseded-option is-selected"
+                        role="option"
+                        data-value="{{ rec.superseded_by_uuid }}"
+                        data-label="{{ rec.superseded_by_uuid[:8] }} (current)"
+                      >{{ rec.superseded_by_uuid[:8] }} (current)</button>
+                    {% endif %}
+                    <div class="superseded-empty" data-superseded-empty hidden>No matching records</div>
+                  </div>
+                </div>
+              </div>
+              <button class="btn btn-primary btn-sm" type="submit">Save</button>
+              <button class="btn btn-sm" type="reset" data-cancel-edit>Cancel</button>
+            </div>
+          </form>
+          <form action="/records/{{ rec.uuid }}/delete" method="post" style="margin-top:0.4rem;" data-confirm="Delete this record permanently?">
+            <input type="hidden" name="return_to" value="/kb/{{ title_detail.full_path }}?mode=manage{% if not active_only %}&active_only=0{% endif %}">
+            <button class="btn btn-danger btn-sm" type="submit">Delete Record</button>
+          </form>
+        </details>
+      {% endif %}
+
+      {% if record_history_map is defined %}
+        {% set rec_events = record_history_map.get(rec.uuid, []) %}
+        <details class="record-history-details">
+          <summary>History ({{ rec_events | length }})</summary>
+          {% if rec_events %}
+            <div class="history-list history-list-compact">
+              {% for ev in rec_events %}
+                <div class="history-item history-item-compact">
+                  <div class="history-header">
+                    <span class="history-time">{{ ev.created_at }}</span>
+                    <span class="history-actor">{{ ev.actor }}</span>
+                    <span class="badge badge-action-{{ ev.action }}">{{ ev.action }}</span>
+                  </div>
+                  {% if ev.summary %}
+                    <div class="history-summary">{{ ev.summary }}</div>
+                  {% endif %}
+                  {% with changes=ev.changes %}
+                    {% include "_curation_changes.html" %}
+                  {% endwith %}
+                </div>
+              {% endfor %}
+            </div>
+          {% else %}
+            <div style="font-size:0.8rem;color:var(--muted);margin-top:0.35rem;">
+              No logged curation events yet (ingested by <strong>{{ rec.ingested_by }}</strong> on {{ rec.created_at }}).
+            </div>
+          {% endif %}
+        </details>
+      {% endif %}
+    </div>
+  {% endfor %}
+
+  {% for child in heading.children %}
+    {% with heading=child %}
+      {% include "_heading_block.html" %}
+    {% endwith %}
+  {% endfor %}
+</section>

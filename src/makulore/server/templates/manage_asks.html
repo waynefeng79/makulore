@@ -1,0 +1,111 @@
+{% extends "base.html" %}
+{% import "_manage_assets.html" as ui %}
+{% block global_flash %}{% endblock %}
+{% block content %}
+<div class="card">
+  <div class="manage-header">
+    <h1 style="margin:0;">Ask Logs</h1>
+    <div class="manage-toolbar">
+      <form class="filter-box" method="get" action="/manage/asks" style="gap:0.35rem;">
+        {% if feedback_filter %}
+          <input type="hidden" name="feedback" value="{{ feedback_filter }}">
+        {% endif %}
+        <span class="filter-icon">{{ ui.icon_search() }}</span>
+        <input
+          class="filter-input"
+          type="search"
+          name="q"
+          value="{{ filter_q | default('') }}"
+          placeholder="Search question, user, answer, or note..."
+          aria-label="Search ask logs"
+        >
+        <button class="btn btn-sm" type="submit">Filter</button>
+        {% if filter_q %}
+          <a class="btn btn-sm" href="/manage/asks{% if feedback_filter %}?feedback={{ feedback_filter }}{% endif %}">Clear</a>
+        {% endif %}
+      </form>
+      <div style="display:flex;gap:0.25rem;align-items:center;">
+        <a class="btn btn-sm {% if not feedback_filter %}btn-primary{% endif %}" href="/manage/asks{% if filter_q %}?q={{ filter_q | urlencode }}{% endif %}">All</a>
+        <a class="btn btn-sm {% if feedback_filter == 'good' %}btn-primary{% endif %}" href="/manage/asks?feedback=good{% if filter_q %}&amp;q={{ filter_q | urlencode }}{% endif %}">Good</a>
+        <a class="btn btn-sm {% if feedback_filter == 'bad' %}btn-primary{% endif %}" href="/manage/asks?feedback=bad{% if filter_q %}&amp;q={{ filter_q | urlencode }}{% endif %}">Bad</a>
+        <a class="btn btn-sm {% if feedback_filter == 'none' %}btn-primary{% endif %}" href="/manage/asks?feedback=none{% if filter_q %}&amp;q={{ filter_q | urlencode }}{% endif %}">None</a>
+      </div>
+    </div>
+  </div>
+
+  {{ ui.flash_messages(msg, error) }}
+
+  {% if traces %}
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Question</th>
+          <th>User</th>
+          <th>Retrieval</th>
+          <th>Feedback</th>
+          <th>Asked At</th>
+          <th style="text-align:right;">Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for t in traces %}
+          <tr>
+            <td>
+              <a href="/manage/asks/{{ t.id }}"><strong>{{ t.question[:90] }}{% if t.question | length > 90 %}...{% endif %}</strong></a>
+              {% if t.has_answer %}
+                <span class="badge badge-active">answered</span>
+              {% endif %}
+              {% if t.feedback_note %}
+                <div style="font-size:0.78rem;color:var(--muted);margin-top:0.15rem;">Note: {{ t.feedback_note }}</div>
+              {% endif %}
+            </td>
+            <td><code>{{ t.asked_by }}</code></td>
+            <td style="font-size:0.82rem;color:var(--muted);">
+              {{ t.step1_heading_count }} hdgs &rarr; {{ t.step2_record_count }} recs
+              {% if t.cited_record_count %} · {{ t.cited_record_count }} cited{% endif %}
+            </td>
+            <td>
+              <span class="badge badge-feedback-{{ t.feedback }}">{{ t.feedback }}</span>
+            </td>
+            <td style="font-size:0.82rem;color:var(--muted);white-space:nowrap;">{{ t.created_at }}</td>
+            <td style="white-space:nowrap;text-align:right;">
+              <div class="row-actions">
+                <a class="btn btn-sm" href="/manage/asks/{{ t.id }}">Inspect</a>
+                <form action="/manage/asks/{{ t.id }}/delete" method="post" data-confirm="Delete this ask trace?">
+                  <input type="hidden" name="return_to" value="{{ current_url_path }}">
+                  <button class="icon-btn icon-btn-danger" type="submit" title="Delete ask trace" aria-label="Delete ask trace">
+                    {{ ui.icon_trash() }}
+                  </button>
+                </form>
+              </div>
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% if offset > 0 or has_more %}
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:0.75rem;">
+        <div>
+          {% if offset > 0 %}
+            <a class="btn btn-sm" href="/manage/asks?offset={{ prev_offset }}&amp;limit={{ limit }}{% if feedback_filter %}&amp;feedback={{ feedback_filter }}{% endif %}{% if filter_q %}&amp;q={{ filter_q | urlencode }}{% endif %}">&larr; Previous</a>
+          {% endif %}
+        </div>
+        <span style="font-size:0.82rem;color:var(--muted);">Showing {{ offset + 1 }}–{{ offset + (traces | length) }}</span>
+        <div>
+          {% if has_more %}
+            <a class="btn btn-sm" href="/manage/asks?offset={{ next_offset }}&amp;limit={{ limit }}{% if feedback_filter %}&amp;feedback={{ feedback_filter }}{% endif %}{% if filter_q %}&amp;q={{ filter_q | urlencode }}{% endif %}">Next &rarr;</a>
+          {% endif %}
+        </div>
+      </div>
+    {% endif %}
+  {% else %}
+    <p style="color:var(--muted);margin-top:0.5rem;">
+      {% if filter_q or feedback_filter %}
+        No ask traces match the current filter.
+      {% else %}
+        No ask traces recorded yet.
+      {% endif %}
+    </p>
+  {% endif %}
+</div>
+{% endblock %}

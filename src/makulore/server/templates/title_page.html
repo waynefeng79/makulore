@@ -1,0 +1,194 @@
+{% extends "base.html" %}
+{% set can_reorder_toc = can_curate and title_detail.status != 'archived' %}
+{% macro render_toc(headings, parent_id='') %}
+  <ul class="toc-list" data-parent-id="{{ parent_id }}">
+    {% for h in headings %}
+      <li class="toc-item" data-heading-id="{{ h.id }}"{% if can_reorder_toc %} draggable="true"{% endif %}>
+        <div class="toc-row">
+          {% if can_reorder_toc %}
+            <span class="toc-drag-handle" title="Drag to reorder or nest" aria-hidden="true">⋮⋮</span>
+          {% endif %}
+          <a href="#{{ 'h-' + h.id if mode == 'manage' else heading_anchor_map.get(h.id, heading_slug(h.name)) }}">{{ h.name }}</a>
+          <span style="color:var(--muted);font-size:0.8rem;">({{ h.records | length }})</span>
+        </div>
+        {% if h.children %}
+          {{ render_toc(h.children, h.id) }}
+        {% endif %}
+      </li>
+    {% endfor %}
+  </ul>
+{% endmacro %}
+
+{% block content %}
+<div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:1rem;flex-wrap:wrap;">
+    <div>
+      <div style="font-size:0.82rem;color:var(--muted);">
+        <code>{{ title_detail.markdown_relpath }}</code> · Updated {{ title_detail.updated_at }}
+      </div>
+      <h1 style="margin:0.2rem 0;">{{ title_detail.name }}</h1>
+      {% if title_detail.description %}
+        <p style="margin:0.25rem 0 0;color:var(--muted);">{{ title_detail.description }}</p>
+      {% endif %}
+    </div>
+    {% if user and user.role == 'admin' %}
+      <div style="display:flex;gap:0.45rem;align-items:center;flex-wrap:wrap;">
+        <a class="btn btn-sm" href="/manage/titles/{{ title_detail.id }}/edit">Edit Title & Prompt</a>
+        {% if title_detail.status != 'archived' %}
+          <form action="/manage/titles/{{ title_detail.id }}/archive" method="post" style="display:inline;" data-confirm="Archive title {{ title_detail.name }}? It will be hidden from the sidebar, search, and ingestion.">
+            <input type="hidden" name="return_to" value="/kb/{{ title_detail.full_path }}">
+            <button class="btn btn-sm" type="submit">Archive</button>
+          </form>
+        {% endif %}
+      </div>
+    {% endif %}
+  </div>
+
+  {% if title_detail.effective_system_prompt or title_detail.inherited_prompts %}
+    <details style="margin-top:0.75rem;">
+      <summary style="cursor:pointer;font-size:0.85rem;color:var(--muted);">
+        Extraction System Prompt{% if title_detail.inherited_prompts %} (includes {{ title_detail.inherited_prompts | length }} inherited folder rule{{ 's' if title_detail.inherited_prompts | length != 1 else '' }}){% endif %}
+      </summary>
+      {% if title_detail.inherited_prompts %}
+        <div style="margin-top:0.45rem;font-size:0.85rem;color:var(--muted);">
+          {% for fp in title_detail.inherited_prompts %}
+            <div style="margin-bottom:0.35rem;">
+              <strong>Folder <code>{{ fp.path or '(root)' }}</code>:</strong>
+              {% if fp.description %}{{ fp.description }}{% endif %}
+            </div>
+          {% endfor %}
+        </div>
+      {% endif %}
+      <pre style="background:#f1f5f9;padding:0.65rem;border-radius:6px;white-space:pre-wrap;font-size:0.85rem;">{{ title_detail.effective_system_prompt }}</pre>
+    </details>
+  {% endif %}
+</div>
+
+{% if title_detail.status == 'archived' %}
+  <div class="archived-banner">
+    <div>
+      <span class="badge badge-archived">archived</span>
+      <strong>This Title is archived.</strong>
+      <span style="color:var(--muted);">Hidden from the sidebar tree, search index, and ingestion catalog. Its <code>.md</code> file is removed until restored.</span>
+    </div>
+    {% if user and user.role == 'admin' %}
+      <form action="/manage/titles/{{ title_detail.id }}/restore" method="post" style="margin:0;">
+        <input type="hidden" name="return_to" value="/kb/{{ title_detail.full_path }}">
+        <button class="btn btn-primary btn-sm" type="submit">Restore Title</button>
+      </form>
+    {% endif %}
+  </div>
+{% endif %}
+
+<div class="tabs">
+  <a class="tab-link {% if mode == 'wiki' %}active{% endif %}" href="/kb/{{ title_detail.full_path }}">Wiki Page (from .md)</a>
+  {% if can_curate %}
+    <a class="tab-link {% if mode == 'manage' %}active{% endif %}" href="/kb/{{ title_detail.full_path }}?mode=manage{% if not active_only %}&active_only=0{% endif %}">Curate Records</a>
+  {% endif %}
+  <a class="tab-link {% if mode == 'raw' %}active{% endif %}" href="/kb/{{ title_detail.full_path }}?mode=raw">Raw .md</a>
+  {% if can_curate %}
+    <a class="tab-link {% if mode == 'history' %}active{% endif %}" href="/kb/{{ title_detail.full_path }}?mode=history">History{% if history_count %} <span class="tab-count">{{ history_count }}</span>{% endif %}</a>
+  {% endif %}
+  {% if can_curate and mode == 'manage' %}
+    <label class="tab-toggle" title="Toggle between active records only and all records (including superseded and archived)">
+      <input
+        type="checkbox"
+        class="switch-input"
+        data-active-only-toggle
+        data-url-on="/kb/{{ title_detail.full_path }}?mode=manage"
+        data-url-off="/kb/{{ title_detail.full_path }}?mode=manage&active_only=0"
+        {% if active_only %}checked{% endif %}
+      >
+      <span class="switch-track" aria-hidden="true"></span>
+      <span class="switch-label">Show active only</span>
+    </label>
+  {% endif %}
+</div>
+
+{% if title_detail.headings and mode not in ['raw', 'history'] %}
+  <div class="toc-box"{% if can_reorder_toc %} data-title-id="{{ title_detail.id }}"{% endif %}>
+    <div class="toc-header">
+      <div>
+        <strong>Contents</strong>
+        {% if can_reorder_toc %}
+          <span class="toc-hint">Drag headings to reorder or nest</span>
+        {% endif %}
+      </div>
+      <span class="toc-status" aria-live="polite"></span>
+    </div>
+    {{ render_toc(title_detail.headings) }}
+  </div>
+{% endif %}
+
+{% if mode == 'raw' %}
+  <div class="card">
+    <pre style="white-space:pre-wrap;background:#0f172a;color:#f8fafc;padding:1rem;border-radius:6px;overflow-x:auto;">{{ raw_markdown }}</pre>
+  </div>
+{% elif mode == 'history' %}
+  <div class="card">
+    <div class="history-toolbar">
+      <div>
+        <strong>Curation History</strong>
+        <span style="color:var(--muted);font-size:0.84rem;margin-left:0.4rem;">Tracks when, who, and what changed for this title</span>
+      </div>
+      {% if title_history %}
+        <input
+          type="search"
+          class="filter-input"
+          style="padding-left:0.75rem;"
+          data-history-filter
+          placeholder="Filter by user, action, or text..."
+          aria-label="Filter curation history"
+        >
+      {% endif %}
+    </div>
+    {% if title_history %}
+      <div class="history-list">
+        {% for ev in title_history %}
+          <div class="history-item" data-history-item data-entity-id="{{ ev.entity_id }}">
+            <div class="history-header">
+              <span class="history-time">{{ ev.created_at }}</span>
+              <span class="history-actor">{{ ev.actor }}</span>
+              <span class="badge badge-action-{{ ev.action }}">{{ ev.action }}</span>
+              <span class="badge">{{ ev.entity_type }}</span>
+              {% if ev.record_uuid %}
+                {% if ev.record_uuid in existing_record_uuids %}
+                  <a class="history-target-link" href="/kb/{{ title_detail.full_path }}?mode=manage&active_only=0#rec-{{ ev.record_uuid }}"><code>{{ ev.record_uuid[:8] }}</code></a>
+                {% else %}
+                  <code>{{ ev.record_uuid[:8] }}</code>
+                {% endif %}
+              {% endif %}
+            </div>
+            {% if ev.summary %}
+              <div class="history-summary">{{ ev.summary }}</div>
+            {% endif %}
+            {% with changes=ev.changes %}
+              {% include "_curation_changes.html" %}
+            {% endwith %}
+          </div>
+        {% endfor %}
+        <div class="no-history-matches" data-history-empty hidden>No matching history events.</div>
+      </div>
+    {% else %}
+      <p style="color:var(--muted);margin:0;">No curation events recorded yet for this title.</p>
+    {% endif %}
+  </div>
+{% elif mode == 'manage' %}
+  <script id="curate-catalog-data" type="application/json">{{ curate_catalog_json | tojson }}</script>
+  <div class="card">
+    {% if title_detail.headings %}
+      {% for h in title_detail.headings %}
+        {% with heading=h %}
+          {% include "_heading_block.html" %}
+        {% endwith %}
+      {% endfor %}
+    {% else %}
+      <p style="color:var(--muted);">No records yet.</p>
+    {% endif %}
+  </div>
+{% else %}
+  <div class="card wiki-body">
+    {{ wiki_html | safe }}
+  </div>
+{% endif %}
+{% endblock %}

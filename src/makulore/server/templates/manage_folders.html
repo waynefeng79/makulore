@@ -1,0 +1,106 @@
+{% extends "base.html" %}
+{% import "_manage_assets.html" as ui %}
+{% block global_flash %}{% endblock %}
+{% block content %}
+<div class="card">
+  <div class="manage-header">
+    <h1 style="margin:0;">Manage Folders</h1>
+    <div class="manage-toolbar">
+      <div class="filter-box">
+        <span class="filter-icon">{{ ui.icon_search() }}</span>
+        <input
+          class="filter-input"
+          type="search"
+          value="{{ filter_q | default('') }}"
+          placeholder="Filter by folder path..."
+          aria-label="Filter by folder path"
+          oninput="filterManageTable(this)"
+        >
+      </div>
+      {% if user and user.role == 'admin' %}
+        <a class="icon-btn icon-btn-lg icon-btn-primary" href="/manage/folders/new" title="New Folder" aria-label="New Folder">
+          {{ ui.icon_plus(18) }}
+        </a>
+      {% endif %}
+    </div>
+  </div>
+
+  {{ ui.flash_messages(msg, error) }}
+
+  {% if folders %}
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Path</th>
+          <th>Description</th>
+          <th>Titles</th>
+          {% if user and user.role == 'admin' %}
+            <th style="text-align:right;">Actions</th>
+          {% endif %}
+        </tr>
+      </thead>
+      <tbody>
+        {% for f in folders %}
+          <tr class="data-row" data-filter="{{ f.path if f.path else '(root)' }}" data-quick-id="quick-folder-{{ loop.index }}">
+            <td><code>{{ f.path if f.path else '(root)' }}</code></td>
+            <td style="color:var(--muted);">{{ f.description or '—' }}</td>
+            <td><span class="badge">{{ f.title_count }}</span></td>
+            {% if user and user.role == 'admin' %}
+              <td style="white-space:nowrap;text-align:right;">
+                <div class="row-actions">
+                  <button
+                    class="icon-btn"
+                    type="button"
+                    title="Quick add subfolder under {{ f.path if f.path else '(root)' }}"
+                    aria-label="Quick add subfolder"
+                    onclick="toggleQuickAdd('quick-folder-{{ loop.index }}')"
+                  >
+                    {{ ui.icon_plus() }}
+                  </button>
+                  <a class="icon-btn" href="/manage/folders/edit?path={{ f.path | urlencode }}" title="Edit folder" aria-label="Edit folder">
+                    {{ ui.icon_pencil() }}
+                  </a>
+                  {% if f.path and f.title_count == 0 %}
+                    <form action="/manage/folders/delete" method="post" data-confirm="Delete empty folder {{ f.path }}?">
+                      <input type="hidden" name="path" value="{{ f.path }}">
+                      <button class="icon-btn icon-btn-danger" type="submit" title="Delete empty folder" aria-label="Delete empty folder">
+                        {{ ui.icon_trash() }}
+                      </button>
+                    </form>
+                  {% endif %}
+                </div>
+              </td>
+            {% endif %}
+          </tr>
+          {% if user and user.role == 'admin' %}
+            <tr id="quick-folder-{{ loop.index }}" class="quick-add-row" hidden>
+              <td colspan="4">
+                <form class="quick-add-form" action="/manage/folders/quick" method="post">
+                  <span class="quick-add-label">
+                    New subfolder under <code>{{ f.path if f.path else '(root)' }}</code>
+                  </span>
+                  <input type="hidden" name="parent_path" value="{{ f.path }}">
+                  <input class="quick-add-input" type="text" name="name" required placeholder="Subfolder name...">
+                  <button class="icon-btn icon-btn-success" type="submit" title="Create subfolder" aria-label="Create subfolder">
+                    {{ ui.icon_check() }}
+                  </button>
+                  <button class="icon-btn" type="button" title="Cancel" aria-label="Cancel" onclick="closeQuickAdd('quick-folder-{{ loop.index }}')">
+                    {{ ui.icon_x() }}
+                  </button>
+                </form>
+              </td>
+            </tr>
+          {% endif %}
+        {% endfor %}
+        <tr class="no-filter-matches" hidden>
+          <td colspan="{% if user and user.role == 'admin' %}4{% else %}3{% endif %}" style="color:var(--muted);text-align:center;padding:1rem;">
+            No matching folders.
+          </td>
+        </tr>
+      </tbody>
+    </table>
+  {% else %}
+    <p style="color:var(--muted);margin-top:0.5rem;">{% if filter_q %}No folders match "{{ filter_q }}".{% else %}No folders defined yet.{% endif %}</p>
+  {% endif %}
+</div>
+{% endblock %}

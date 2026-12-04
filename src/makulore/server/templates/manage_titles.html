@@ -1,0 +1,140 @@
+{% extends "base.html" %}
+{% import "_manage_assets.html" as ui %}
+{% block global_flash %}{% endblock %}
+{% block content %}
+<div class="card">
+  <div class="manage-header">
+    <h1 style="margin:0;">Manage Titles</h1>
+    <div class="manage-toolbar">
+      <div class="filter-box">
+        <span class="filter-icon">{{ ui.icon_search() }}</span>
+        <input
+          class="filter-input"
+          type="search"
+          value="{{ filter_q | default('') }}"
+          placeholder="Filter by title path..."
+          aria-label="Filter by title path"
+          oninput="filterManageTable(this)"
+        >
+      </div>
+      <label class="tab-toggle" title="Include archived titles">
+        <input
+          type="checkbox"
+          class="switch-input"
+          data-active-only-toggle
+          data-url-on="/manage/titles?include_archived=1{% if filter_q %}&q={{ filter_q | urlencode }}{% endif %}"
+          data-url-off="/manage/titles{% if filter_q %}?q={{ filter_q | urlencode }}{% endif %}"
+          {% if include_archived %}checked{% endif %}
+        >
+        <span class="switch-track" aria-hidden="true"></span>
+        <span class="switch-label">Show archived{% if archived_count %} ({{ archived_count }}){% endif %}</span>
+      </label>
+      {% if user and user.role == 'admin' %}
+        <a class="icon-btn icon-btn-lg icon-btn-primary" href="/manage/titles/new" title="New Title" aria-label="New Title">
+          {{ ui.icon_plus(18) }}
+        </a>
+      {% endif %}
+    </div>
+  </div>
+
+  {{ ui.flash_messages(msg, error) }}
+
+  {% if titles %}
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Path</th>
+          <th>Name</th>
+          <th>Description</th>
+          <th>Records</th>
+          {% if user and user.role == 'admin' %}
+            <th style="text-align:right;">Actions</th>
+          {% endif %}
+        </tr>
+      </thead>
+      <tbody>
+        {% for t in titles %}
+          <tr class="data-row {% if t.status == 'archived' %}row-archived{% endif %}" data-filter="{{ t.full_path }} {{ t.name }} {{ t.status }}" data-quick-id="quick-title-{{ loop.index }}">
+            <td>
+              <code><a href="/kb/{{ t.full_path }}">{{ t.full_path }}</a></code>
+              {% if t.status == 'archived' %}
+                <span class="badge badge-archived">archived</span>
+              {% endif %}
+            </td>
+            <td>{{ t.name }}</td>
+            <td style="color:var(--muted);">{{ t.description or '—' }}</td>
+            <td><span class="badge">{{ t.record_count }}</span></td>
+            {% if user and user.role == 'admin' %}
+              <td style="white-space:nowrap;text-align:right;">
+                <div class="row-actions">
+                  {% if t.status != 'archived' %}
+                    <button
+                      class="icon-btn"
+                      type="button"
+                      title="Quick add title in {{ t.folder_path if t.folder_path else '(root)' }}"
+                      aria-label="Quick add title in folder"
+                      onclick="toggleQuickAdd('quick-title-{{ loop.index }}')"
+                    >
+                      {{ ui.icon_plus() }}
+                    </button>
+                  {% endif %}
+                  <a class="icon-btn" href="/manage/titles/{{ t.id }}/edit" title="Edit title" aria-label="Edit title">
+                    {{ ui.icon_pencil() }}
+                  </a>
+                  {% if t.status == 'archived' %}
+                    <form action="/manage/titles/{{ t.id }}/restore" method="post">
+                      <input type="hidden" name="return_to" value="{{ current_url_path }}">
+                      <button class="icon-btn icon-btn-success" type="submit" title="Restore title" aria-label="Restore title">
+                        {{ ui.icon_archive_restore() }}
+                      </button>
+                    </form>
+                  {% else %}
+                    <form action="/manage/titles/{{ t.id }}/archive" method="post" data-confirm="Archive title {{ t.name }}?">
+                      <input type="hidden" name="return_to" value="{{ current_url_path }}">
+                      <button class="icon-btn" type="submit" title="Archive title" aria-label="Archive title">
+                        {{ ui.icon_archive() }}
+                      </button>
+                    </form>
+                  {% endif %}
+                  <form action="/manage/titles/{{ t.id }}/delete" method="post" data-confirm="Delete title {{ t.name }} and all its records?">
+                    <input type="hidden" name="return_to" value="{{ current_url_path }}">
+                    <button class="icon-btn icon-btn-danger" type="submit" title="Delete title" aria-label="Delete title">
+                      {{ ui.icon_trash() }}
+                    </button>
+                  </form>
+                </div>
+              </td>
+            {% endif %}
+          </tr>
+          {% if user and user.role == 'admin' and t.status != 'archived' %}
+            <tr id="quick-title-{{ loop.index }}" class="quick-add-row" hidden>
+              <td colspan="5">
+                <form class="quick-add-form" action="/manage/titles/quick" method="post">
+                  <span class="quick-add-label">
+                    New title under <code>{{ t.folder_path if t.folder_path else '(root)' }}</code>
+                  </span>
+                  <input type="hidden" name="folder_path" value="{{ t.folder_path }}">
+                  <input class="quick-add-input" type="text" name="name" required placeholder="New title name...">
+                  <button class="icon-btn icon-btn-success" type="submit" title="Create title" aria-label="Create title">
+                    {{ ui.icon_check() }}
+                  </button>
+                  <button class="icon-btn" type="button" title="Cancel" aria-label="Cancel" onclick="closeQuickAdd('quick-title-{{ loop.index }}')">
+                    {{ ui.icon_x() }}
+                  </button>
+                </form>
+              </td>
+            </tr>
+          {% endif %}
+        {% endfor %}
+        <tr class="no-filter-matches" hidden>
+          <td colspan="{% if user and user.role == 'admin' %}5{% else %}4{% endif %}" style="color:var(--muted);text-align:center;padding:1rem;">
+            No matching titles.
+          </td>
+        </tr>
+      </tbody>
+    </table>
+  {% else %}
+    <p style="color:var(--muted);margin-top:0.5rem;">{% if filter_q %}No titles match "{{ filter_q }}".{% else %}No titles defined yet.{% endif %}</p>
+  {% endif %}
+</div>
+{% endblock %}
