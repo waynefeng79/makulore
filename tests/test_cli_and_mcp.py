@@ -2130,3 +2130,73 @@ def test_custom_ingestion_temp_dir_and_mcp_out_dir(tmp_path: Path, monkeypatch) 
     )
     assert len(committed_mcp["created_records"]) == 1
     assert explicit_out.exists()
+
+
+def test_chunk_markdown_preserves_complete_sections_top_down() -> None:
+    """Verify top-down section-tree chunking keeps complete sections intact across nesting levels."""
+    from makulore.client.chunker import chunk_markdown
+
+    def _body(chars: int, word: str) -> str:
+        return (word + " ") * (chars // (len(word) + 1))
+
+    # 1. Small ## S1 + fitting ## S2 (with 3x 3.8k ### children) + ## S3 -> S2 stays intact
+    md1 = (
+        "# Doc\n\n## S1\n\n"
+        + _body(1000, "aaa")
+        + "\n\n## S2\n\n"
+        + "".join(f"### S2.{sub}\n\n{_body(3800, 'bbb')}\n\n" for sub in "abc")
+        + "## S3\n\n"
+        + _body(3000, "ccc")
+    )
+    chunks1 = chunk_markdown(md1, max_chunk_chars=12000)
+    assert len(chunks1) == 3
+    assert "## S1" in chunks1[0].content_md and "## S2" not in chunks1[0].content_md
+    assert (
+        "## S2" in chunks1[1].content_md
+        and "### S2.a" in chunks1[1].content_md
+        and "### S2.b" in chunks1[1].content_md
+        and "### S2.c" in chunks1[1].content_md
+    )
+    assert "## S3" in chunks1[2].content_md
+    assert all(c.char_count <= 12000 for c in chunks1)
+
+    # 2. No # H1 title: four ~5k ## sections (each with 3 ### children) stay 4 whole sections
+    md2 = "".join(
+        f"## Sec{n}\n\n{_body(300, 'ddd')}\n\n"
+        + "".join(f"### Sec{n}.{i}\n\n{_body(1500, 'eee')}\n\n" for i in range(1, 4))
+        for n in range(1, 5)
+    )
+    chunks2 = chunk_markdown(md2, max_chunk_chars=12000)
+    assert len(chunks2) == 4
+    for n, ch in enumerate(chunks2, start=1):
+        assert f"## Sec{n}" in ch.content_md
+        for i in range(1, 4):
+            assert f"### Sec{n}.{i}" in ch.content_md
+
+    # 3. Oversized ## A: fitting ### A2 (with 3x 2.7k #### children) is not cut by greedy fill from ### A1
+    md3 = (
+        "# Doc\n\n## A\n\n### A1\n\n"
+        + _body(5000, "fff")
+        + "\n\n### A2\n\n"
+        + "".join(f"#### A2.{sub}\n\n{_body(2700, 'ggg')}\n\n" for sub in "abc")
+        + "### A3\n\n"
+        + _body(3000, "hhh")
+    )
+    chunks3 = chunk_markdown(md3, max_chunk_chars=12000)
+    assert len(chunks3) == 3
+    assert "### A1" in chunks3[0].content_md and "### A2" not in chunks3[0].content_md
+    assert (
+        "### A2" in chunks3[1].content_md
+        and "#### A2.a" in chunks3[1].content_md
+        and "#### A2.b" in chunks3[1].content_md
+        and "#### A2.c" in chunks3[1].content_md
+    )
+    assert "### A3" in chunks3[2].content_md
+
+    # 4. Bare # Doc parent before an oversized leaf ## Big never emits a standalone '# Doc' chunk
+    md4 = "# Doc\n\n## Big\n\n" + ("Z" * 13000)
+    chunks4 = chunk_markdown(md4, max_chunk_chars=12000)
+    assert len(chunks4) == 2
+    assert all(c.content_md.strip() != "# Doc" for c in chunks4)
+    assert chunks4[0].content_md.startswith("# Doc\n\n## Big")
+    assert all(c.char_count <= 12000 for c in chunks4)

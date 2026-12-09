@@ -361,14 +361,74 @@ def _format_passage_locator(
     return struct_tag or page_tag
 
 
-def _major_key(passage: _Passage) -> tuple[object, ...]:
-    if passage.kind in {"slide", "sheet"}:
-        return (passage.kind, passage.label)
-    if passage.kind == "heading":
-        if passage.level >= 2 and len(passage.heading_path) >= 2:
-            return ("heading", tuple(passage.heading_path[:2]))
-        return ("heading", tuple(passage.heading_path[:1]))
-    return (passage.kind, "")
+@dataclass(slots=True)
+class _SectionNode:
+    """Tree node representing a heading section (and its nested subsections) or a flat passage."""
+
+    passage: _Passage
+    children: list[_SectionNode] = field(default_factory=list)
+    subtree_passages: list[_Passage] = field(default_factory=list)
+    subtree_chars: int = 0
+
+
+def _build_section_tree(passages: list[_Passage]) -> list[_SectionNode]:
+    """Arrange flat parsed passages into a heading hierarchy tree."""
+    roots: list[_SectionNode] = []
+    stack: list[_SectionNode] = []
+
+    for passage in passages:
+        node = _SectionNode(passage=passage)
+        if passage.kind == "heading":
+            while stack and stack[-1].passage.level >= passage.level:
+                stack.pop()
+            if stack:
+                stack[-1].children.append(node)
+            else:
+                roots.append(node)
+            stack.append(node)
+        else:
+            stack.clear()
+            roots.append(node)
+
+    def _compute_metrics(node: _SectionNode) -> None:
+        flat: list[_Passage] = [node.passage]
+        for child in node.children:
+            _compute_metrics(child)
+            flat.extend(child.subtree_passages)
+        node.subtree_passages = flat
+        node.subtree_chars = sum(len(p.text) for p in flat) + 2 * (len(flat) - 1)
+
+    for root in roots:
+        _compute_metrics(root)
+    return roots
+
+
+def _compute_breadcrumb_prefix(
+    first_passage: _Passage, content_len: int, max_chars: int
+) -> str:
+    if not first_passage.ancestor_lines:
+        return ""
+    candidate = "\n".join(first_passage.ancestor_lines)
+    if len(candidate) + 80 <= max_chars and len(candidate) + 2 + content_len <= max_chars:
+        return candidate
+    return ""
+
+
+def _is_ancestor_prefix_of(cur_passages: list[_Passage], target: _Passage) -> bool:
+    if not cur_passages or target.kind != "heading":
+        return False
+    return all(
+        p.kind == "heading"
+        and len(p.heading_path) < len(target.heading_path)
+        and target.heading_path[: len(p.heading_path)] == p.heading_path
+        for p in cur_passages
+    )
+
+
+def _has_only_bare_headings(passages: list[_Passage]) -> bool:
+    return bool(passages) and all(
+        p.kind == "heading" and "\n" not in p.text.strip() for p in passages
+    )
 
 
 def _hard_slice_text(text: str, max_chars: int) -> list[str]:
@@ -555,94 +615,92 @@ def chunk_markdown(
             )
         ]
 
+    roots = _build_section_tree(passages)
     min_major_chunk_chars = min(max_chunk_chars // 4, 1500)
     emitted: list[tuple[str, str]] = []
     cur_passages: list[_Passage] = []
     cur_prefix = ""
-    cur_major: tuple[object, ...] | None = None
     cur_len = 0
 
+    def discard_cur() -> None:
+        nonlocal cur_passages, cur_prefix, cur_len
+        cur_passages = []
+        cur_prefix = ""
+        cur_len = 0
+
     def flush_cur() -> None:
-        nonlocal cur_passages, cur_prefix, cur_major, cur_len
         if cur_passages:
             body = "\n\n".join(p.text for p in cur_passages)
             joined = f"{cur_prefix}\n\n{body}" if cur_prefix else body
             emitted.append((_format_passage_locator(cur_passages, joined), joined))
-            cur_passages = []
-            cur_prefix = ""
-            cur_major = None
-            cur_len = 0
+            discard_cur()
 
-    for passage in passages:
-        p_major = _major_key(passage)
-        # Break before a new major topic/section once the active chunk has substantial content
-        if (
-            cur_passages
-            and passage.kind in {"heading", "slide", "sheet"}
-            and p_major != cur_major
-            and cur_len >= min_major_chunk_chars
-        ):
-            flush_cur()
-
-        # Check if parent heading breadcrumb fits alongside a fresh child chunk
-        fresh_prefix = ""
-        if not cur_passages and passage.ancestor_lines:
-            candidate = "\n".join(passage.ancestor_lines)
-            if (
-                len(candidate) + 80 <= max_chunk_chars
-                and len(candidate) + 2 + len(passage.text) <= max_chunk_chars
+    def _emit_oversized_leaf(passage: _Passage) -> None:
+        if cur_passages:
+            if _is_ancestor_prefix_of(cur_passages, passage) and _has_only_bare_headings(
+                cur_passages
             ):
-                fresh_prefix = candidate
-
-        if len(passage.text) > max_chunk_chars:
-            flush_cur()
-            ancestor = "\n".join(passage.ancestor_lines) if passage.ancestor_lines else ""
-            emitted.extend(
-                _split_oversized_passage(passage, max_chunk_chars, ancestor_prefix=ancestor)
-            )
-            continue
-
-        needed_with_prefix = (
-            len(fresh_prefix) + 2 + len(passage.text)
-            if fresh_prefix
-            else len(passage.text)
+                discard_cur()
+            else:
+                flush_cur()
+        ancestor = "\n".join(passage.ancestor_lines) if passage.ancestor_lines else ""
+        emitted.extend(
+            _split_oversized_passage(passage, max_chunk_chars, ancestor_prefix=ancestor)
         )
 
-        join_sep = "\n\n"
-        add_len = needed_with_prefix if not cur_passages else len(join_sep) + len(passage.text)
-        if cur_passages and cur_len + add_len > max_chunk_chars:
-            flush_cur()
-            if passage.ancestor_lines:
-                candidate = "\n".join(passage.ancestor_lines)
-                if (
-                    len(candidate) + 80 <= max_chunk_chars
-                    and len(candidate) + 2 + len(passage.text) <= max_chunk_chars
-                ):
-                    fresh_prefix = candidate
-            needed_with_prefix = (
-                len(fresh_prefix) + 2 + len(passage.text)
-                if fresh_prefix
-                else len(passage.text)
-            )
-            add_len = needed_with_prefix
-
+    def _append_passages(
+        items: list[_Passage], total_chars: int, first_passage: _Passage
+    ) -> None:
+        nonlocal cur_passages, cur_prefix, cur_len
         if not cur_passages:
-            cur_prefix = fresh_prefix
-            cur_major = p_major
-        elif (
-            len(cur_passages) == 1
-            and cur_passages[0].kind == "heading"
-            and passage.kind == "heading"
-            and len(passage.heading_path) > len(cur_passages[0].heading_path)
-            and passage.heading_path[: len(cur_passages[0].heading_path)]
-            == cur_passages[0].heading_path
-        ):
-            # A tiny parent heading container packed with its first subsection adopts that subsection's major key
-            cur_major = p_major
+            cur_prefix = _compute_breadcrumb_prefix(first_passage, total_chars, max_chunk_chars)
+            cur_passages = list(items)
+            cur_len = (len(cur_prefix) + 2 if cur_prefix else 0) + total_chars
+        else:
+            cur_passages.extend(items)
+            cur_len += 2 + total_chars
 
-        cur_passages.append(passage)
-        cur_len += add_len
+    def _pack_nodes(nodes: list[_SectionNode]) -> None:
+        for node in nodes:
+            if node.subtree_chars <= max_chunk_chars:
+                is_anc = _is_ancestor_prefix_of(cur_passages, node.passage)
+                if (
+                    cur_passages
+                    and not is_anc
+                    and node.passage.kind in {"heading", "slide", "sheet"}
+                    and cur_len >= min_major_chunk_chars
+                ):
+                    flush_cur()
+                if cur_passages and cur_len + 2 + node.subtree_chars > max_chunk_chars:
+                    if is_anc and _has_only_bare_headings(cur_passages):
+                        discard_cur()
+                    else:
+                        flush_cur()
+                _append_passages(node.subtree_passages, node.subtree_chars, node.passage)
+                continue
 
+            if not node.children:
+                _emit_oversized_leaf(node.passage)
+                continue
+
+            # Oversized parent section: isolate from previous sibling, pack own intro, and descend
+            is_anc = _is_ancestor_prefix_of(cur_passages, node.passage)
+            if cur_passages and not is_anc:
+                flush_cur()
+
+            if len(node.passage.text) > max_chunk_chars:
+                _emit_oversized_leaf(node.passage)
+            else:
+                if cur_passages and cur_len + 2 + len(node.passage.text) > max_chunk_chars:
+                    if is_anc and _has_only_bare_headings(cur_passages):
+                        discard_cur()
+                    else:
+                        flush_cur()
+                _append_passages([node.passage], len(node.passage.text), node.passage)
+
+            _pack_nodes(node.children)
+
+    _pack_nodes(roots)
     flush_cur()
 
     return [
