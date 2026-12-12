@@ -370,38 +370,17 @@ _ASK_STOPWORDS = frozenset(
 )
 
 
-def _expand_plural_token(tok: str) -> list[str]:
-    """Return [tok] plus a light query-time singular variant for regular English plurals."""
-    if len(tok) < 4 or not tok.isascii() or not tok.isalpha():
-        return [tok]
-    if tok.endswith("ies") and len(tok) >= 5:
-        return [tok, f"{tok[:-3]}y"]
-    if tok.endswith("s") and not tok.endswith(("ss", "us", "is")):
-        return [tok, tok[:-1]]
-    return [tok]
-
-
-def _build_ask_fts_queries(raw_query: str) -> tuple[str, str]:
-    """Build exact-token + light plural-expanded AND and OR FTS5 queries for Q&A."""
+def _build_ask_fts_query(raw_query: str) -> str:
+    """Build an exact-token OR FTS5 query for Q&A after stopword removal."""
     cleaned = re.sub(r"['’]s\b", "", raw_query, flags=re.IGNORECASE)
     raw_tokens = [tok.lower() for tok in re.findall(r"[^\W_]+", cleaned) if tok]
     if not raw_tokens:
-        return "", ""
+        return ""
     filtered = [tok for tok in raw_tokens if tok not in _ASK_STOPWORDS]
     tokens = filtered or raw_tokens
     # Deduplicate preserving order before truncating to top 24 unique tokens
     unique_tokens = list(dict.fromkeys(tokens))[:24]
-    clauses: list[str] = []
-    for tok in unique_tokens:
-        variants = _expand_plural_token(tok)
-        if len(variants) == 1:
-            clauses.append(f'"{variants[0]}"')
-        else:
-            joined = " OR ".join(f'"{v}"' for v in variants)
-            clauses.append(f"({joined})")
-    and_q = " AND ".join(clauses)
-    or_q = " OR ".join(clauses)
-    return and_q, or_q
+    return " OR ".join(f'"{tok}"' for tok in unique_tokens)
 
 
 def _rrf_fuse(ranked_lists: list[list[str]], *, k: int = 60) -> dict[str, float]:
@@ -3785,52 +3764,40 @@ class MakuloreRepository:
         limit: int,
         include_snippet: bool = False,
     ) -> list[tuple[str, str]]:
-        """Run exact+plural Q&A BM25 record search with AND-first then OR backfill."""
-        and_q, or_q = _build_ask_fts_queries(raw_query)
-        if not and_q:
+        """Run exact-token single-pass OR BM25 record search for Q&A."""
+        fts_expr = _build_ask_fts_query(raw_query)
+        if not fts_expr:
             return []
         snip_expr = (
             "snippet(search_index, 4, '', '', '...', 18) AS snip,"
             if include_snippet
             else "'' AS snip,"
         )
-        results: list[tuple[str, str]] = []
-        seen_ids: set[str] = set()
-
-        for fts_expr in ([and_q] if and_q == or_q else [and_q, or_q]):
-            remaining = limit - len(results)
-            if remaining <= 0:
-                break
-            try:
-                rows = conn.execute(
-                    f"""
-                    SELECT entity_id,
-                           {snip_expr}
-                           bm25(search_index, 0.0, 0.0, 0.0, 1.5, 1.0, 0.5) AS rank
-                    FROM search_index
-                    WHERE search_index MATCH ?
-                      AND entity_type = 'record'
-                    ORDER BY rank ASC
-                    LIMIT ?
-                    """,
-                    (fts_expr, limit),
-                ).fetchall()
-            except sqlite3.OperationalError:
-                continue
-            for r in rows:
-                eid = str(r["entity_id"])
-                if eid in seen_ids:
-                    continue
-                seen_ids.add(eid)
-                snip = (
-                    _preview_snippet(str(r["snip"] or ""), max_len=140)
-                    if include_snippet
-                    else ""
-                )
-                results.append((eid, snip))
-                if len(results) >= limit:
-                    break
-        return results
+        try:
+            rows = conn.execute(
+                f"""
+                SELECT entity_id,
+                       {snip_expr}
+                       bm25(search_index, 0.0, 0.0, 0.0, 1.5, 1.0, 0.5) AS rank
+                FROM search_index
+                WHERE search_index MATCH ?
+                  AND entity_type = 'record'
+                ORDER BY rank ASC
+                LIMIT ?
+                """,
+                (fts_expr, limit),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        return [
+            (
+                str(r["entity_id"]),
+                _preview_snippet(str(r["snip"] or ""), max_len=140)
+                if include_snippet
+                else "",
+            )
+            for r in rows
+        ]
 
     @staticmethod
     def _parse_json_str_list(raw: str | None) -> list[str]:

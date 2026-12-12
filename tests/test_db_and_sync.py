@@ -943,10 +943,10 @@ def test_makulore_ask_repo_retrieval_quotas_and_hydration(tmp_path: Path) -> Non
     rec_jwks = res_commit.created_records[1].uuid
     rec_general = res_commit.created_records[2].uuid
 
-    # 1. Step 1: exact+plural expansion ('tokens'->'token', 'rotations'->not matched via *, stopwords ignored)
+    # 1. Step 1: exact-token single-pass OR BM25 (stopwords ignored, no prefix '*' or plural stripping)
     # Also 'General' heading surfaces via bm25_hits when question mentions certificates!
     prep = repo.ask_prepare(
-        "How do we handle tokens and certificates?",
+        "How do we handle token and certificates?",
         asked_by="alice",
         record_hit_quota=20,
     )
@@ -956,10 +956,12 @@ def test_makulore_ask_repo_retrieval_quotas_and_hydration(tmp_path: Path) -> Non
     assert any(h.name == "Token Rotation" and h.bm25_hits >= 1 for h in all_headings.values())
     assert any(h.name == "General" and h.bm25_hits >= 1 for h in all_headings.values())
 
-    # Exact token matching avoids '*' noise ('log' does not match 'Logical')
+    # Exact token matching avoids '*' noise ('log' does not match 'Logical') and s-stripping ('tokens' does not match 'token')
     prep_log = repo.ask_prepare("log", asked_by="alice", record_trace=False)
     assert prep_log.ask_id == ""
     assert prep_log.bm25_record_uuids == []
+    prep_plural = repo.ask_prepare("tokens", asked_by="alice", record_trace=False)
+    assert prep_plural.bm25_record_uuids == []
 
     # Shared catalog helper: include_empty_titles=True includes empty Titles while ask excludes them
     empty_title = repo.create_title(TitleCreate(folder_path="eng", name="Empty Draft"))
@@ -1035,7 +1037,7 @@ def test_ask_audit_regressions_migration_ranking_unicode_and_chunks(tmp_path: Pa
     import sqlite3
 
     from makulore.config import ServerConfig
-    from makulore.db.repository import _build_ask_fts_queries
+    from makulore.db.repository import _build_ask_fts_query
     from makulore.models import AskRetrieveRequest
     from makulore.server.app import create_app
 
@@ -1087,13 +1089,13 @@ def test_ask_audit_regressions_migration_ranking_unicode_and_chunks(tmp_path: Pa
     migrated_prep = migrated_app.state.repo.ask_prepare("KerberosKeytab", asked_by="alice")
     assert len(migrated_prep.bm25_record_uuids) == 1
 
-    # 2. _build_ask_fts_queries handles contractions, Unicode, and >24 words
-    and_q, or_q = _build_ask_fts_queries("What's the database's café 東京 port configuration?")
-    assert '"s"' not in and_q and '"what"' not in and_q
-    assert '"café"' in and_q and '"東京"' in and_q and '"database"' in and_q
+    # 2. _build_ask_fts_query handles contractions, Unicode, >24 words, and exact-token OR without plural stripping
+    or_q = _build_ask_fts_query("What's the database's café 東京 port configuration?")
+    assert '"s"' not in or_q and '"what"' not in or_q
+    assert '"café"' in or_q and '"東京"' in or_q and '"database"' in or_q
+    assert _build_ask_fts_query("tokens buses") == '"tokens" OR "buses"'
     long_q = "the " * 25 + "uniquesentinel"
-    long_and, _ = _build_ask_fts_queries(long_q)
-    assert '"uniquesentinel"' in long_and
+    assert '"uniquesentinel"' in _build_ask_fts_query(long_q)
 
     # 3. ask_retrieve keeps explicit heading_ids selections even when broad queries exceed record_quota
     repo, _ = _setup_repo(tmp_path / "rank")
