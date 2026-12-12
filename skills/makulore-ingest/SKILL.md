@@ -55,11 +55,13 @@ Batch-fetch extraction prompts (`effective_system_prompt`), `existing_heading_pa
 For each returned Title context (and only the chunks that matched it):
 1. Follow `effective_system_prompt` (inherited folder prompts root -> nested subfolders + Title `system_prompt`) strictly when extracting facts.
 2. Write short, precise, self-contained atomic Markdown `content_md` records:
+   - Start each record with a short, descriptive name in bold on its own line, followed by a blank line and the record body. Use the name as a label inside `content_md`, not as a `heading path` segment.
    - Summarize key facts, decisions, conclusions, and exact identifiers/numbers/commands rather than copying long prose, raw logs, full tables, or boilerplate — the full original content is preserved in the linked Source, so leave verbose details there unless `effective_system_prompt` explicitly requires verbatim retention.
    - Include a specific `locator` when applicable (e.g., `"Page 4"`, `"Slide 7"`, `"Sheet: Limits"`, `"Attachment: spec.pdf"` — or the chunk's `locator`) so readers can jump back to the underlying detail in the source.
 3. Assign `heading_path` (e.g. `["Architecture", "Authentication"]` or `["Deployment"]`):
+   - Use headings for shared topics. Keep distinct records as separate entries and give them the same `heading_path` when they belong to the same topic. For example, `**Canary rollout**` and `**Rollback procedure**` can be separate records under `["Deployment"]` within the same Title.
    - Prefer an **existing** heading path from `selected_headings` / `existing_heading_paths` whenever it fits cleanly.
-   - Only propose a **new** heading path when no existing heading is suitable.
+   - Only propose a **new** heading path when no existing heading is suitable. Name it for the topic, not for the individual record, even if it starts with just one record.
 4. If a new record directly updates or replaces an existing active record returned under `selected_headings`, set `supersedes_uuid` to the old record's UUID.
 5. Set `source_ref` to `"primary"` (or the attachment's `ref_id` such as `"att-1"` if the fact came from an extracted email attachment).
 
