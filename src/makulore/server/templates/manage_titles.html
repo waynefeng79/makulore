@@ -29,7 +29,7 @@
         <span class="switch-track" aria-hidden="true"></span>
         <span class="switch-label">Show archived{% if archived_count %} ({{ archived_count }}){% endif %}</span>
       </label>
-      {% if user and user.role == 'admin' %}
+      {% if user and user.role in ['author', 'admin'] %}
         <a class="icon-btn icon-btn-lg icon-btn-primary" href="/manage/titles/new" title="New Title" aria-label="New Title">
           {{ ui.icon_plus(18) }}
         </a>
@@ -47,7 +47,7 @@
           <th>Name</th>
           <th>Description</th>
           <th>Records</th>
-          {% if user and user.role == 'admin' %}
+          {% if user and user.role in ['author', 'admin'] %}
             <th style="text-align:right;">Actions</th>
           {% endif %}
         </tr>
@@ -64,10 +64,10 @@
             <td>{{ t.name }}</td>
             <td style="color:var(--muted);">{{ t.description or '—' }}</td>
             <td><span class="badge">{{ t.record_count }}</span></td>
-            {% if user and user.role == 'admin' %}
+            {% if user and user.role in ['author', 'admin'] %}
               <td style="white-space:nowrap;text-align:right;">
                 <div class="row-actions">
-                  {% if t.status != 'archived' %}
+                  {% if t.status != 'archived' and (user.role == 'admin' or t.folder_path) %}
                     <button
                       class="icon-btn"
                       type="button"
@@ -78,35 +78,37 @@
                       {{ ui.icon_plus() }}
                     </button>
                   {% endif %}
-                  <a class="icon-btn" href="/manage/titles/{{ t.id }}/edit" title="Edit title" aria-label="Edit title">
-                    {{ ui.icon_pencil() }}
-                  </a>
-                  {% if t.status == 'archived' %}
-                    <form action="/manage/titles/{{ t.id }}/restore" method="post">
+                  {% if user.role == 'admin' %}
+                    <a class="icon-btn" href="/manage/titles/{{ t.id }}/edit" title="Edit title" aria-label="Edit title">
+                      {{ ui.icon_pencil() }}
+                    </a>
+                    {% if t.status == 'archived' %}
+                      <form action="/manage/titles/{{ t.id }}/restore" method="post">
+                        <input type="hidden" name="return_to" value="{{ current_url_path }}">
+                        <button class="icon-btn icon-btn-success" type="submit" title="Restore title" aria-label="Restore title">
+                          {{ ui.icon_archive_restore() }}
+                        </button>
+                      </form>
+                    {% else %}
+                      <form action="/manage/titles/{{ t.id }}/archive" method="post" data-confirm="Archive title {{ t.name }}?">
+                        <input type="hidden" name="return_to" value="{{ current_url_path }}">
+                        <button class="icon-btn" type="submit" title="Archive title" aria-label="Archive title">
+                          {{ ui.icon_archive() }}
+                        </button>
+                      </form>
+                    {% endif %}
+                    <form action="/manage/titles/{{ t.id }}/delete" method="post" data-confirm="Delete title {{ t.name }} and all its records?">
                       <input type="hidden" name="return_to" value="{{ current_url_path }}">
-                      <button class="icon-btn icon-btn-success" type="submit" title="Restore title" aria-label="Restore title">
-                        {{ ui.icon_archive_restore() }}
-                      </button>
-                    </form>
-                  {% else %}
-                    <form action="/manage/titles/{{ t.id }}/archive" method="post" data-confirm="Archive title {{ t.name }}?">
-                      <input type="hidden" name="return_to" value="{{ current_url_path }}">
-                      <button class="icon-btn" type="submit" title="Archive title" aria-label="Archive title">
-                        {{ ui.icon_archive() }}
+                      <button class="icon-btn icon-btn-danger" type="submit" title="Delete title" aria-label="Delete title">
+                        {{ ui.icon_trash() }}
                       </button>
                     </form>
                   {% endif %}
-                  <form action="/manage/titles/{{ t.id }}/delete" method="post" data-confirm="Delete title {{ t.name }} and all its records?">
-                    <input type="hidden" name="return_to" value="{{ current_url_path }}">
-                    <button class="icon-btn icon-btn-danger" type="submit" title="Delete title" aria-label="Delete title">
-                      {{ ui.icon_trash() }}
-                    </button>
-                  </form>
                 </div>
               </td>
             {% endif %}
           </tr>
-          {% if user and user.role == 'admin' and t.status != 'archived' %}
+          {% if user and t.status != 'archived' and (user.role == 'admin' or (user.role == 'author' and t.folder_path)) %}
             <tr id="quick-title-{{ loop.index }}" class="quick-add-row" hidden>
               <td colspan="5">
                 <form class="quick-add-form" action="/manage/titles/quick" method="post">
@@ -127,7 +129,7 @@
           {% endif %}
         {% endfor %}
         <tr class="no-filter-matches" hidden>
-          <td colspan="{% if user and user.role == 'admin' %}5{% else %}4{% endif %}" style="color:var(--muted);text-align:center;padding:1rem;">
+          <td colspan="{% if user and user.role in ['author', 'admin'] %}5{% else %}4{% endif %}" style="color:var(--muted);text-align:center;padding:1rem;">
             No matching titles.
           </td>
         </tr>

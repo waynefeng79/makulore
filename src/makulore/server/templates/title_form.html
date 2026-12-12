@@ -8,25 +8,32 @@
   <form action="{% if title_obj %}/manage/titles/{{ title_obj.id }}/edit{% else %}/manage/titles/new{% endif %}" method="post">
     <div class="form-group">
       <label>Title Name</label>
-      <input type="text" name="name" required value="{{ title_obj.name if title_obj else '' }}" placeholder="e.g., Auth Service Architecture">
+      <input type="text" name="name" required value="{{ title_obj.name if title_obj else (form_values.name if form_values else '') }}" placeholder="e.g., Auth Service Architecture">
     </div>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:0.75rem;">
       <div class="form-group">
-        <label>Folder Path (optional, slash-separated)</label>
-        <input type="text" name="folder_path" value="{{ title_obj.folder_path if title_obj else '' }}" placeholder="e.g., platform/backend">
+        <label>Folder Path ({% if not title_obj and user and user.role != 'admin' %}required, existing folder{% else %}optional, slash-separated{% endif %})</label>
+        <input type="text" name="folder_path" {% if not title_obj and user and user.role != 'admin' %}required{% endif %} {% if existing_folders %}list="existing-folders-list"{% endif %} value="{{ title_obj.folder_path if title_obj else (form_values.folder_path if form_values else '') }}" placeholder="e.g., platform/backend">
+        {% if existing_folders %}
+          <datalist id="existing-folders-list">
+            {% for fp in existing_folders %}
+              <option value="{{ fp }}"></option>
+            {% endfor %}
+          </datalist>
+        {% endif %}
       </div>
       <div class="form-group">
         <label>Slug (optional, auto-derived from name)</label>
-        <input type="text" name="slug" value="{{ title_obj.slug if title_obj else '' }}" placeholder="e.g., auth-service">
+        <input type="text" name="slug" value="{{ title_obj.slug if title_obj else (form_values.slug if form_values else '') }}" placeholder="e.g., auth-service">
       </div>
     </div>
     <div class="form-group">
       <label>Description (used by Stage 1 LLM routing)</label>
-      <textarea name="description" rows="3" placeholder="What belongs in this Title?">{{ title_obj.description if title_obj else '' }}</textarea>
+      <textarea name="description" rows="3" placeholder="What belongs in this Title?">{{ title_obj.description if title_obj else (form_values.description if form_values else '') }}</textarea>
     </div>
     <div class="form-group">
       <label>System Prompt (used by Stage 2 extraction)</label>
-      <textarea name="system_prompt" rows="6" placeholder="Specific instructions on what facts to extract, formatting preferences, and heading conventions...">{{ title_obj.system_prompt if title_obj else '' }}</textarea>
+      <textarea name="system_prompt" rows="6" placeholder="Specific instructions on what facts to extract, formatting preferences, and heading conventions...">{{ title_obj.system_prompt if title_obj else (form_values.system_prompt if form_values else '') }}</textarea>
     </div>
     {% if title_obj %}
       <div class="form-group">

@@ -45,12 +45,15 @@ Read `chunks` (and load chunk contents via `get_ingestion_chunks` when `chunked:
 - Select the relevant existing **`heading_ids`** across `catalog.titles` whose `path` and parent Title/Folder `description` match the chunk content.
 - If a source fits an existing Title but needs a **`[NEW]`** heading path (no existing heading fits cleanly, or the Title has `headings: []`), note that Title's `title_ref` (`id` or `path`).
 - Cross-title / multi-heading placement is allowed and encouraged when content spans multiple topics.
-- Titles are created manually by an admin (never auto-created during ingestion). If 0 Titles match, **stop without uploading or registering the Source** — inform the user so they can manually create a new Title first (e.g. in the Web UI under `/manage/titles` or via `create_title` if admin) and re-run, or skip ingestion.
+- If a source (or an unmatched chunk group) has no suitable existing Title, **propose a new Title in an existing non-root folder** from `catalog.folders` (root `""` is NOT allowed — only folders manually created by an admin; if `catalog` was omitted by the decision-model fast path and `skipped_chunk_ids` holds content worth filing, call `list_folders()` to inspect existing non-root folders):
+  - Include it in `new_titles` (`{"folder_path": "<existing-folder>", "name": "<Title Name>", "description": "<1-2 sentence routing description>", "system_prompt": "<optional extraction rules>"}`, optional `slug`) when validating and committing — **do NOT call `create_title` ahead of human confirmation**, so Titles, Headings, and Records are reviewed and committed atomically together.
+  - **Never invent a non-existent folder and never target root `""`** (folders are admin-governed). If no suitable existing non-root folder exists, stop without uploading or registering the Source and ask the user to have an admin create the folder first.
 
 ### Step 3: Stage 2 — Targeted Per-Heading Extraction (`get_headings` / `headings get`)
-Batch-fetch extraction prompts (`effective_system_prompt`), `existing_heading_paths`, and **active records ONLY for the selected headings**:
+Batch-fetch extraction prompts (`effective_system_prompt`), `existing_heading_paths`, and **active records ONLY for the selected headings** (for existing Titles):
 - Call MCP tool `get_headings(heading_ids=["<hid_1>", "<hid_2>"], title_refs=["<new_heading_title_ref>"])`
 - *(CLI fallback: `makulore headings get --heading-id <hid_1> --heading-id <hid_2> --title <new_heading_title_ref> --json`)*
+- When proposing a **`[NEW TITLE]`** in an existing non-root folder, call `list_folders()` to inspect inherited folder `system_prompt` values (root `""` -> parent folders -> target `folder_path`) and follow them alongside any proposed Title `system_prompt`. Reference the proposed Title in `entries` by its normalized `folder_path/slug`.
 
 For each returned Title context (and only the chunks that matched it):
 1. Follow `effective_system_prompt` (inherited folder prompts root -> nested subfolders + Title `system_prompt`) strictly when extracting facts.
@@ -67,15 +70,16 @@ For each returned Title context (and only the chunks that matched it):
 5. Set `source_ref` to `"primary"` (or the attachment's `ref_id` such as `"att-1"` if the fact came from an extracted email attachment).
 
 ### Step 4: Validate, Preview, Edit & Commit (`validate_ingestion_plan` + `commit_ingestion_plan`)
-1. Validate your `entries` directly with `plan_template_path` (which hydrates the full unchunked `source` without echoing `parsed_markdown`):
-   - Call MCP tool `validate_ingestion_plan(plan_template_path="<plan_template_path>", reingest_mode="append", entries=[...])` *(or `plan_json={...}` if constructing a custom plan)*
-   - *(CLI fallback: update `entries` in `plan_template_path` and run `makulore ingest validate "<plan_template_path>" --json`)*
+1. Validate your `entries` (and any proposed `new_titles`) directly with `plan_template_path` (which hydrates the full unchunked `source` without echoing `parsed_markdown`):
+   - Call MCP tool `validate_ingestion_plan(plan_template_path="<plan_template_path>", reingest_mode="append", new_titles=[...], entries=[...])` *(omit `new_titles` when targeting only existing Titles, or pass `plan_json={...}` if constructing a custom plan)*
+   - *(CLI fallback: update `new_titles` and `entries` in `plan_template_path` and run `makulore ingest validate "<plan_template_path>" --json`)*
 2. Present a numbered preview in chat showing:
    - Source (and duplicate warning if applicable)
-   - Each entry's target **Title**, **Heading Path** marked `[EXISTING]` or `[NEW]`, **Record content** (preserving any lists), `locator`, and any `supersedes_uuid`
-   - Ask the user to confirm or request edits (reassigning Title/Heading, editing/splitting/dropping records, or—if authenticated as an admin in token mode—updating a Title's `description`/`system_prompt` via `update_title` / `makulore titles update`, archiving, or restoring).
+   - Any proposed **`[NEW TITLE]`** entries (target existing `folder_path`, `full_path`, `name`, `description`, and optional `system_prompt`)
+   - Each entry's target **Title** (marked `[NEW TITLE]` if newly proposed), **Heading Path** marked `[EXISTING]` or `[NEW]`, **Record content** (preserving any lists), `locator`, and any `supersedes_uuid`
+   - Ask the user to confirm or request edits (renaming/retargeting/dropping proposed Titles, reassigning Title/Heading, editing/splitting/dropping records, or—if authenticated as an admin in token mode—updating an existing Title's `description`/`system_prompt` via `update_title` / `makulore titles update`, archiving, or restoring).
 3. Apply any requested edits, re-validate if changed, and commit once confirmed (or immediately if the user explicitly requested hands-free batch ingestion):
-   - Call MCP tool `commit_ingestion_plan(plan_template_path="<plan_template_path>", reingest_mode="append", entries=[...])` *(or `plan_json={...}` / `plan_file_path="<plan_path>"`)*
+   - Call MCP tool `commit_ingestion_plan(plan_template_path="<plan_template_path>", reingest_mode="append", new_titles=[...], entries=[...])` *(atomically creates any proposed Titles in existing folders + Headings + Records; or pass `plan_json={...}` / `plan_file_path="<plan_path>"`)*
    - *(CLI fallback: `makulore ingest commit "<plan_template_path>" --yes --json`)*
 
 ## Searching & Reading Existing Knowledge

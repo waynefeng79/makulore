@@ -184,6 +184,7 @@ def _resolve_plan_input(
     plan_json: dict[str, Any] | None = None,
     plan_template_path: str | None = None,
     entries: list[dict[str, Any]] | None = None,
+    new_titles: list[dict[str, Any]] | None = None,
     reingest_mode: ReingestMode | None = None,
     allow_file_path: bool = False,
 ) -> tuple[IngestionPlan | None, Path | None, Path | None]:
@@ -205,14 +206,20 @@ def _resolve_plan_input(
             )
         tpl_path = Path(plan_template_path)  # type: ignore[arg-type]
         plan = build_plan_from_template(
-            tpl_path, entries, reingest_mode=reingest_mode
+            tpl_path, entries, new_titles=new_titles, reingest_mode=reingest_mode
         )
         return plan, None, tpl_path.parent
     if has_json:
         plan = IngestionPlan.model_validate(plan_json)
+        if new_titles is not None:
+            plan.new_titles = [TitleCreate.model_validate(nt) for nt in new_titles]
         if reingest_mode is not None:
             plan.reingest_mode = reingest_mode
         return plan, None, None
+    if entries is not None or new_titles is not None:
+        raise ValueError(
+            "Do not pass 'entries' or 'new_titles' together with 'plan_file_path'."
+        )
     return None, Path(plan_file_path), None  # type: ignore[arg-type]
 
 
@@ -222,13 +229,15 @@ def validate_ingestion_plan(
     plan_json: dict[str, Any] | None = None,
     plan_template_path: str | None = None,
     entries: list[dict[str, Any]] | None = None,
+    new_titles: list[dict[str, Any]] | None = None,
     reingest_mode: ReingestMode | None = None,
 ) -> dict[str, Any]:
-    """Validate an IngestionPlan (via plan_template_path + entries, or full plan_json) against the server and see EXISTING vs NEW headings."""
+    """Validate an IngestionPlan (via plan_template_path + entries + optional new_titles in existing non-root folders, or full plan_json) against the server and see NEW TITLE / EXISTING / NEW heading status."""
     plan, _, _ = _resolve_plan_input(
         plan_json=plan_json,
         plan_template_path=plan_template_path,
         entries=entries,
+        new_titles=new_titles,
         reingest_mode=reingest_mode,
         allow_file_path=False,
     )
@@ -246,13 +255,15 @@ def commit_ingestion_plan(
     plan_json: dict[str, Any] | None = None,
     plan_template_path: str | None = None,
     entries: list[dict[str, Any]] | None = None,
+    new_titles: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Upload sources and atomically commit an approved IngestionPlan (via plan_template_path + entries, inline plan_json, or plan_file_path)."""
+    """Upload sources and atomically commit an approved IngestionPlan including any proposed new_titles in existing non-root folders, headings, and records (via plan_template_path + entries + optional new_titles, inline plan_json, or plan_file_path)."""
     plan, plan_path, cleanup_dir = _resolve_plan_input(
         plan_file_path=plan_file_path,
         plan_json=plan_json,
         plan_template_path=plan_template_path,
         entries=entries,
+        new_titles=new_titles,
         reingest_mode=reingest_mode,
         allow_file_path=True,
     )
@@ -305,7 +316,7 @@ def create_title(
     description: str = "",
     system_prompt: str = "",
 ) -> dict[str, Any]:
-    """Create a new KB Title (admin permission required in token mode)."""
+    """Create a new KB Title (author or admin in token mode; authors must target an existing non-root folder)."""
     with _tool_client() as client:
         return client.create_title(
             TitleCreate(

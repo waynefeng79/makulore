@@ -1664,3 +1664,115 @@ def test_audit_regression_flash_error_rendering(tmp_path: Path) -> None:
     account_err_resp = client.get("/account?error=Tokens+disabled")
     assert account_err_resp.status_code == 200
     assert "Tokens disabled" in account_err_resp.text
+
+
+def test_author_web_ui_create_title_in_existing_folder_only(tmp_path: Path) -> None:
+    """Authors can create Titles via Web UI inside existing folders, but cannot edit/delete Titles or create Folders."""
+    cfg = ServerConfig(
+        data_dir=tmp_path / "data",
+        auth_mode="token",
+        admin_user="admin",
+        admin_password="pw",
+        admin_token="mk_web_author_admin",
+    )
+    app = create_app(cfg)
+    admin_client = TestClient(app)
+    hdr = {"Authorization": "Bearer mk_web_author_admin"}
+
+    # Admin creates an author, a reader, and an explicit folder 'eng'
+    admin_client.post(
+        "/api/v1/users",
+        headers=hdr,
+        json={"username": "alice", "display_name": "Alice", "role": "author", "password": "apw"},
+    )
+    admin_client.post(
+        "/api/v1/users",
+        headers=hdr,
+        json={"username": "bob", "display_name": "Bob", "role": "reader", "password": "bpw"},
+    )
+    f_resp = admin_client.put(
+        "/api/v1/folders",
+        headers=hdr,
+        json={"path": "eng", "description": "Engineering docs", "system_prompt": ""},
+    )
+    assert f_resp.status_code == 200
+
+    author_client = TestClient(app)
+    author_client.post("/login", data={"username": "alice", "password": "apw"}, follow_redirects=False)
+
+    reader_client = TestClient(app)
+    reader_client.post("/login", data={"username": "bob", "password": "bpw"}, follow_redirects=False)
+
+    # Reader blocked from /manage/titles/new and /manage/titles/quick
+    assert reader_client.get("/manage/titles/new").status_code == 403
+    assert (
+        reader_client.post(
+            "/manage/titles/quick",
+            data={"name": "Nope", "folder_path": "eng"},
+            follow_redirects=False,
+        ).status_code
+        == 403
+    )
+
+    # Author sees New Title button & quick-add title controls for non-root 'eng', NOT root or folder creation
+    manage_page = author_client.get("/manage/titles")
+    assert manage_page.status_code == 200
+    assert "/manage/titles/new" in manage_page.text
+    assert "/manage/titles/quick" in manage_page.text
+    assert 'title="Add title in (root)"' not in manage_page.text
+    assert 'title="Add title in eng"' in manage_page.text
+    assert "/manage/folders/quick" not in manage_page.text
+
+    # Author can open /manage/titles/new (includes existing folder datalist)
+    form_page = author_client.get("/manage/titles/new")
+    assert form_page.status_code == 200
+    assert 'value="eng"' in form_page.text
+
+    # Author rejected when targeting root or a nonexistent folder
+    root_submit = author_client.post(
+        "/manage/titles/new",
+        data={"name": "Root Ghost", "folder_path": ""},
+        follow_redirects=False,
+    )
+    assert root_submit.status_code == 400
+    assert "Root folder is not allowed" in root_submit.text
+
+    bad_submit = author_client.post(
+        "/manage/titles/new",
+        data={"name": "Ghost", "folder_path": "unknown-dir"},
+        follow_redirects=False,
+    )
+    assert bad_submit.status_code == 400
+    assert "does not exist" in bad_submit.text
+
+    # Author succeeds when creating a Title in existing folder 'eng'
+    ok_submit = author_client.post(
+        "/manage/titles/new",
+        data={
+            "name": "API Gateway",
+            "folder_path": "eng",
+            "description": "Gateway routing rules",
+        },
+        follow_redirects=False,
+    )
+    assert ok_submit.status_code == 303
+    assert ok_submit.headers["location"] == "/kb/eng/api-gateway"
+
+    # Author can quick-add a Title in existing folder 'eng'
+    quick_ok = author_client.post(
+        "/manage/titles/quick",
+        data={"name": "Cache Layer", "folder_path": "eng", "return_to": "/manage/titles"},
+        follow_redirects=False,
+    )
+    assert quick_ok.status_code == 303
+    assert "error=" not in quick_ok.headers["location"]
+    assert author_client.get("/kb/eng/cache-layer").status_code == 200
+
+    # Author still gets 403 on Title edit/delete and Folder creation
+    t_id = admin_client.get("/api/v1/titles/eng/api-gateway", headers=hdr).json()["id"]
+    assert author_client.get(f"/manage/titles/{t_id}/edit").status_code == 403
+    assert (
+        author_client.post(f"/manage/titles/{t_id}/delete", follow_redirects=False).status_code
+        == 403
+    )
+    assert author_client.get("/manage/folders/new").status_code == 403

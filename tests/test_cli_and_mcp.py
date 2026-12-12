@@ -2200,3 +2200,196 @@ def test_chunk_markdown_preserves_complete_sections_top_down() -> None:
     assert all(c.content_md.strip() != "# Doc" for c in chunks4)
     assert chunks4[0].content_md.startswith("# Doc\n\n## Big")
     assert all(c.char_count <= 12000 for c in chunks4)
+
+
+def test_mcp_author_proposes_new_title_in_existing_folder_and_commits_atomically(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """End-to-end MCP workflow: author validates & atomically commits a proposed Title + Heading + Record."""
+    from io import StringIO
+
+    from rich.console import Console
+
+    from makulore.client import mcp_server as mcp_mod
+    from makulore.client.ingest import build_plan_from_template, render_plan_preview
+    from makulore.models import ValidationReport
+
+    cfg = ServerConfig(
+        data_dir=tmp_path / "data",
+        auth_mode="token",
+        admin_user="admin",
+        admin_password="pw",
+        admin_token="mk_mcp_admin_tok",
+    )
+    app = create_app(cfg)
+    tc = TestClient(app)
+    admin_hdr = {"Authorization": "Bearer mk_mcp_admin_tok"}
+
+    # Admin creates an author user and an existing empty folder 'eng'
+    u_resp = tc.post(
+        "/api/v1/users",
+        headers=admin_hdr,
+        json={"username": "alice", "display_name": "Alice", "role": "author", "password": "apw"},
+    )
+    assert u_resp.status_code == 201
+    tok_resp = tc.post(
+        f"/api/v1/users/{u_resp.json()['id']}/tokens",
+        headers=admin_hdr,
+        json={"name": "mcp"},
+    )
+    author_token = tok_resp.json()["token"]
+    f_resp = tc.put(
+        "/api/v1/folders",
+        headers=admin_hdr,
+        json={"path": "eng", "description": "Engineering topics", "system_prompt": "Keep numbers exact."},
+    )
+    assert f_resp.status_code == 200
+
+    author_tc = TestClient(app, headers={"Authorization": f"Bearer {author_token}"})
+
+    class _AuthorClient(MakuloreClient):
+        def __init__(self) -> None:
+            self.base_url = "http://testserver"
+            self.token = author_token
+            self.trusted_user = ""
+            self.timeout = 30.0
+            self._client = author_tc
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(mcp_mod, "_tool_client", lambda: _AuthorClient())
+
+    doc_path = tmp_path / "payments_notes.md"
+    doc_path.write_text("# Payments API\n\nWebhooks retry up to 5 times with backoff.\n", encoding="utf-8")
+
+    prep = mcp_mod.prepare_ingestion_tool(target=str(doc_path))
+    assert prep["catalog"]["titles"] == []
+    assert any(f["path"] == "eng" for f in prep["catalog"]["folders"])
+    tpl_path = prep["plan_template_path"]
+
+    # Proposed title at root or in nonexistent folder fails validation (and preview prioritizes error over description)
+    root_val = mcp_mod.validate_ingestion_plan(
+        plan_template_path=tpl_path,
+        new_titles=[
+            {
+                "folder_path": "",
+                "name": "Root Payments",
+                "description": "Should not hide error in preview",
+            }
+        ],
+        entries=[
+            {
+                "title_ref": "root-payments",
+                "heading_path": ["Webhooks"],
+                "content_md": "**Retry limit**\n\nUp to 5 retries.",
+            }
+        ],
+    )
+    assert root_val["valid"] is False
+    assert any("Root folder is not allowed" in e for e in root_val["errors"])
+    err_buf = StringIO()
+    err_plan_obj = build_plan_from_template(
+        Path(tpl_path),
+        [
+            {
+                "title_ref": "root-payments",
+                "heading_path": ["Webhooks"],
+                "content_md": "**Retry limit**\n\nUp to 5 retries.",
+            }
+        ],
+        new_titles=[
+            {
+                "folder_path": "",
+                "name": "Root Payments",
+                "description": "Should not hide error in preview",
+            }
+        ],
+    )
+    render_plan_preview(
+        err_plan_obj,
+        ValidationReport.model_validate(root_val),
+        console=Console(file=err_buf, force_terminal=False, width=160),
+    )
+    assert "Root folder is not allowed" in err_buf.getvalue()
+    assert "Should not hide error in preview" not in err_buf.getvalue()
+
+    # Combining plan_file_path with new_titles raises a clear ToolError instead of silently ignoring new_titles
+    with pytest.raises(mcp_mod.ToolError, match="Do not pass"):
+        mcp_mod.commit_ingestion_plan(
+            plan_file_path=tpl_path,
+            new_titles=[{"folder_path": "eng", "name": "Ignored"}],
+        )
+
+    bad_val = mcp_mod.validate_ingestion_plan(
+        plan_template_path=tpl_path,
+        new_titles=[{"folder_path": "no-such-folder", "name": "Payments API"}],
+        entries=[
+            {
+                "title_ref": "no-such-folder/payments-api",
+                "heading_path": ["Webhooks"],
+                "content_md": "**Retry limit**\n\nUp to 5 retries.",
+            }
+        ],
+    )
+    assert bad_val["valid"] is False
+    assert any("does not exist" in e for e in bad_val["errors"])
+
+    # Proposed title in existing folder 'eng' validates cleanly
+    new_titles = [
+        {
+            "folder_path": "eng",
+            "name": "Payments API",
+            "description": "Payments webhooks and billing rules",
+        }
+    ]
+    entries = [
+        {
+            "title_ref": "eng/payments-api",
+            "heading_path": ["Webhooks"],
+            "content_md": "**Retry limit**\n\nWebhooks retry up to 5 times with backoff.",
+            "locator": "Payments API",
+        }
+    ]
+    val = mcp_mod.validate_ingestion_plan(
+        plan_template_path=tpl_path,
+        new_titles=new_titles,
+        entries=entries,
+    )
+    assert val["valid"] is True, val["errors"]
+    assert val["new_titles"][0]["status"] == "NEW"
+    assert val["new_titles"][0]["full_path"] == "eng/payments-api"
+    assert val["entries"][0]["title_status"] == "NEW"
+    assert val["entries"][0]["heading_status"] == "NEW"
+
+    # Preview renders Proposed New Titles & [NEW TITLE] marker
+    buf = StringIO()
+    plan_obj = build_plan_from_template(Path(tpl_path), entries, new_titles=new_titles)
+    render_plan_preview(
+        plan_obj,
+        ValidationReport.model_validate(val),
+        console=Console(file=buf, force_terminal=False, width=120),
+    )
+    preview_text = buf.getvalue()
+    assert "Proposed New Titles" in preview_text
+    assert "eng/payments-api" in preview_text
+    assert "NEW TITLE" in preview_text
+
+    # Before human confirmation, Title does NOT exist yet on server
+    assert tc.get("/api/v1/titles/eng/payments-api", headers=admin_hdr).status_code == 404
+
+    # Human confirms -> atomic commit creates Title + Heading + Record + .md
+    committed = mcp_mod.commit_ingestion_plan(
+        plan_template_path=tpl_path,
+        new_titles=new_titles,
+        entries=entries,
+    )
+    assert committed["created_titles"] == ["eng/payments-api"]
+    assert len(committed["created_records"]) == 1
+    assert committed["created_records"][0]["title_full_path"] == "eng/payments-api"
+
+    # Server now has the Title, inherited folder prompt, record, and synced Markdown file
+    detail = tc.get("/api/v1/titles/eng/payments-api", headers=admin_hdr)
+    assert detail.status_code == 200
+    assert "Keep numbers exact." in detail.json()["effective_system_prompt"]
+    assert (cfg.kb_dir / "eng" / "payments-api.md").is_file()

@@ -66,17 +66,33 @@ def test_token_auth_roles_reader_author_and_admin(tmp_path: Path) -> None:
     ).json()["token"]
     reader_hdr = {"Authorization": f"Bearer {reader_tok}"}
 
-    # Author cannot create or modify Titles
+    # Reader cannot create Titles; author cannot create a Title at root or in a nonexistent folder
+    assert (
+        client.post(
+            "/api/v1/titles",
+            headers=reader_hdr,
+            json={"name": "Reader Forbidden Title"},
+        ).status_code
+        == 403
+    )
     assert (
         client.post(
             "/api/v1/titles",
             headers=alice_hdr,
-            json={"name": "Forbidden Title"},
+            json={"folder_path": "", "name": "Root Forbidden Title"},
         ).status_code
-        == 403
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/v1/titles",
+            headers=alice_hdr,
+            json={"folder_path": "nonexistent-folder", "name": "Forbidden Folder Title"},
+        ).status_code
+        == 422
     )
 
-    # Admin creates Title
+    # Admin creates Title (which establishes the 'infra' folder)
     title_resp = client.post(
         "/api/v1/titles",
         headers=admin_hdr,
@@ -90,13 +106,32 @@ def test_token_auth_roles_reader_author_and_admin(tmp_path: Path) -> None:
     assert title_resp.status_code == 201
     title_id = title_resp.json()["id"]
 
-    # Author can read titles and ingest/curate records, but cannot edit Title metadata
+    # Author can create a Title inside an existing folder (and root),
+    # and can read titles and ingest/curate records, but cannot edit/delete Titles
+    author_title_resp = client.post(
+        "/api/v1/titles",
+        headers=alice_hdr,
+        json={
+            "folder_path": "infra",
+            "name": "Networking",
+            "description": "Cluster networking notes",
+        },
+    )
+    assert author_title_resp.status_code == 201
+    assert author_title_resp.json()["full_path"] == "infra/networking"
     assert client.get("/api/v1/titles", headers=alice_hdr).status_code == 200
     assert (
         client.patch(
             f"/api/v1/titles/{title_id}",
             headers=alice_hdr,
             json={"description": "nope"},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.delete(
+            f"/api/v1/titles/{author_title_resp.json()['id']}",
+            headers=alice_hdr,
         ).status_code
         == 403
     )
@@ -195,7 +230,7 @@ def test_token_auth_roles_reader_author_and_admin(tmp_path: Path) -> None:
         },
     )
     assert f_put.status_code == 200
-    assert f_put.json()["title_count"] == 1
+    assert f_put.json()["title_count"] == 2
 
     t_detail = client.get("/api/v1/titles/infra/kubernetes", headers=alice_hdr).json()
     assert "Always record region and cluster name." in t_detail["effective_system_prompt"]

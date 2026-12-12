@@ -517,7 +517,7 @@ def titles_create(
     prompt: str = typer.Option("", "--prompt", help="Extraction system prompt"),
     json_out: bool = typer.Option(False, "--json", help="Emit JSON output"),
 ) -> None:
-    """Create a new KB Title (admin)."""
+    """Create a new KB Title (author in existing non-root folder, or admin)."""
     with _api_client() as client:
         created = client.create_title(
             TitleCreate(

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from makulore.db.database import Database
-from makulore.db.repository import ConflictError, MakuloreRepository, ValidationError
+from makulore.db.repository import ConflictError, MakuloreRepository, NotFoundError, ValidationError
 from makulore.markdown_sync.renderer import MarkdownSyncManager, render_markdown_to_html
 from makulore.models import (
     CommitEntryPayload,
@@ -1478,3 +1478,206 @@ def test_audit_regression_repository_and_renderer(tmp_path: Path) -> None:
 
     # Unused import guard check
     _ = IngestionAttachmentSpec
+
+
+def test_ingestion_plan_with_proposed_new_titles_and_atomicity(tmp_path: Path) -> None:
+    """Validate and atomically commit proposed new_titles in existing folders, with rollback on failure."""
+    repo, sync = _setup_repo(tmp_path)
+
+    # Admin sets up an empty folder 'eng/services' and an existing title in 'ops'
+    repo.upsert_folder(
+        FolderUpsert(
+            path="eng/services",
+            description="Service docs",
+            system_prompt="Keep API limits explicit.",
+        )
+    )
+    existing = repo.create_title(TitleCreate(folder_path="ops", name="Payments"))
+    archived = repo.create_title(TitleCreate(folder_path="eng/services", name="Legacy API"))
+    repo.update_title(archived.id, TitleUpdate(status="archived"))
+
+    src_spec = IngestionSourceSpec(
+        source_type="url",
+        title="Billing Spec",
+        canonical_url="https://example.com/billing",
+    )
+
+    # 1. Validation rejects root folder, nonexistent folder, archived conflict, duplicate proposed title, and ambiguous bare slug
+    bad_plan = IngestionPlan(
+        source=src_spec,
+        new_titles=[
+            TitleCreate(folder_path="", name="Root Disallowed"),
+            TitleCreate(folder_path="missing-folder", name="Ghost"),
+            TitleCreate(folder_path="eng/services", name="Legacy API"),
+            TitleCreate(folder_path="eng/services", name="Billing"),
+            TitleCreate(folder_path="eng/services", name="Billing"),
+            TitleCreate(folder_path="eng/services", name="Payments"),
+        ],
+        entries=[
+            IngestionPlanEntry(
+                title_ref="missing-folder/ghost",
+                heading_path=["Overview"],
+                content_md="Should report failed proposed title.",
+            ),
+            IngestionPlanEntry(
+                title_ref="payments",
+                heading_path=["Limits"],
+                content_md="Ambiguous across ops/payments and eng/services/payments.",
+            ),
+        ],
+    )
+    bad_report = repo.validate_plan(bad_plan)
+    assert bad_report.valid is False
+    assert any("Root folder is not allowed" in e for e in bad_report.errors)
+    assert any("does not exist" in e for e in bad_report.errors)
+    assert any("archived" in e for e in bad_report.errors)
+    assert any("Duplicate proposed title path" in e for e in bad_report.errors)
+    assert any("failed validation" in e for e in bad_report.errors)
+    assert any("Ambiguous title reference" in e for e in bad_report.errors)
+
+    # 2. Valid plan with proposed new title in existing non-root folder + unused proposed title warning
+    good_plan = IngestionPlan(
+        source=src_spec,
+        new_titles=[
+            TitleCreate(
+                folder_path="eng/services",
+                name="Billing API",
+                description="Billing endpoints and webhooks",
+                system_prompt="Extract rate limits.",
+            ),
+            TitleCreate(folder_path="ops", name="Unused Ops Note"),
+        ],
+        entries=[
+            IngestionPlanEntry(
+                title_ref="eng/services/billing-api",
+                heading_path=["Rate Limits"],
+                content_md="**Burst cap**\n\n100 req/s per tenant.",
+                locator="Section 2",
+            ),
+            IngestionPlanEntry(
+                title_ref=existing.id,
+                heading_path=["Billing Link"],
+                content_md="**Service link**\n\nBilling API handles retries.",
+            ),
+        ],
+    )
+    good_report = repo.validate_plan(good_plan)
+    assert good_report.valid is True, good_report.errors
+    assert len(good_report.new_titles) == 2
+    assert good_report.new_titles[0].status == "NEW"
+    assert good_report.new_titles[0].full_path == "eng/services/billing-api"
+    assert good_report.entries[0].title_status == "NEW"
+    assert good_report.entries[0].heading_status == "NEW"
+    assert good_report.entries[1].title_status == "EXISTING"
+    assert any("ops/unused-ops-note" in w for w in good_report.warnings)
+
+    # 3. Atomic rollback: if an entry fails during commit_ingestion, proposed title is NOT left behind
+    src = repo.create_source(
+        source_type="url",
+        title="Billing Spec",
+        canonical_url="https://example.com/billing",
+        ingested_by="alice",
+    )
+    with pytest.raises(NotFoundError):
+        repo.commit_ingestion(
+            CommitRequest(
+                primary_source_uuid=src.uuid,
+                new_titles=[
+                    TitleCreate(
+                        folder_path="eng/services",
+                        name="Rollback Title",
+                    )
+                ],
+                entries=[
+                    CommitEntryPayload(
+                        title_ref="eng/services/rollback-title",
+                        heading_path=["Overview"],
+                        content_md="Should roll back.",
+                        supersedes_uuid="nonexistent-record-uuid",
+                        source_uuid=src.uuid,
+                    )
+                ],
+            ),
+            ingested_by="alice",
+        )
+    with pytest.raises(NotFoundError):
+        repo.get_title_by_ref("eng/services/rollback-title")
+
+    # 4. Commit succeeds atomically: creates title + heading + record + FTS + .md + curation log
+    commit_res, affected_ids = repo.commit_ingestion(
+        CommitRequest(
+            primary_source_uuid=src.uuid,
+            new_titles=[
+                TitleCreate(
+                    folder_path="eng/services",
+                    name="Billing API",
+                    description="Billing endpoints and webhooks",
+                    system_prompt="Extract rate limits.",
+                )
+            ],
+            entries=[
+                CommitEntryPayload(
+                    title_ref="eng/services/billing-api",
+                    heading_path=["Rate Limits"],
+                    content_md="**Burst cap**\n\n100 req/s per tenant.",
+                    locator="Section 2",
+                    source_uuid=src.uuid,
+                )
+            ],
+        ),
+        ingested_by="alice",
+    )
+    assert commit_res.created_titles == ["eng/services/billing-api"]
+    assert len(commit_res.created_records) == 1
+    assert commit_res.created_records[0].title_full_path == "eng/services/billing-api"
+
+    sync.sync_titles(repo, affected_ids)
+    created_title = repo.get_title_by_ref("eng/services/billing-api")
+    assert "Keep API limits explicit." in created_title.effective_system_prompt
+    assert "Extract rate limits." in created_title.effective_system_prompt
+    assert (tmp_path / "kb" / "eng" / "services" / "billing-api.md").is_file()
+    hits = repo.search("Burst cap")
+    assert any(h.title_path == "eng/services/billing-api" for h in hits)
+    events = repo.list_curation_events(title_id=created_title.id)
+    assert any(e.entity_type == "title" and e.action == "created" and e.actor == "alice" for e in events)
+
+    # 5. Regression checks: archived-only implicit folder rejected, invalid root does not shadow active bare slug,
+    # and errored entry targeting a valid proposed title does not trigger a false unused-title warning
+    retired_only = repo.create_title(TitleCreate(folder_path="retired", name="Old Doc"))
+    repo.update_title(retired_only.id, TitleUpdate(status="archived"))
+    with pytest.raises(ValidationError, match="does not exist"):
+        repo.create_title(
+            TitleCreate(folder_path="retired", name="New Doc"),
+            require_existing_folder=True,
+        )
+
+    reg_plan = IngestionPlan(
+        source=src_spec,
+        new_titles=[
+            TitleCreate(folder_path="retired", name="Hidden Folder Doc"),
+            TitleCreate(folder_path="", name="Payments"),
+            TitleCreate(folder_path="eng/services", name="Webhooks"),
+        ],
+        entries=[
+            IngestionPlanEntry(
+                title_ref="payments",
+                heading_path=["Overview"],
+                content_md="Should resolve to existing active ops/payments.",
+            ),
+            IngestionPlanEntry(
+                title_ref="eng/services/webhooks",
+                heading_path=["Retries"],
+                content_md="Valid proposed title, bad source_ref.",
+                source_ref="att-missing",
+            ),
+        ],
+    )
+    reg_report = repo.validate_plan(reg_plan)
+    assert reg_report.valid is False
+    assert reg_report.new_titles[0].status == "ERROR"
+    assert "does not exist" in (reg_report.new_titles[0].error or "")
+    assert reg_report.entries[0].title_full_path == "ops/payments"
+    assert reg_report.entries[0].title_status == "EXISTING"
+    assert reg_report.entries[0].error is None
+    assert reg_report.entries[1].title_status == "NEW"
+    assert not any("eng/services/webhooks" in w for w in reg_report.warnings)

@@ -13,7 +13,7 @@ import sqlite3
 import uuid
 from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from makulore.db.database import _SEARCH_INDEX_FTS_DDL, Database, is_legacy_fts_schema
 from makulore.models import (
@@ -59,6 +59,7 @@ from makulore.models import (
     UserPublic,
     ValidationEntryResult,
     ValidationReport,
+    ValidationTitleResult,
 )
 from makulore.utils import allocate_elastic_quota, truncate_text
 
@@ -818,9 +819,15 @@ class MakuloreRepository:
     # Titles & Headings
     # ------------------------------------------------------------------
 
-    def _resolve_title_row(self, conn: sqlite3.Connection, ref: str) -> sqlite3.Row | None:
+    @staticmethod
+    def _clean_title_ref(ref: str) -> tuple[str, str]:
         cleaned = re.sub(r"/+", "/", ref.strip().replace("\\", "/")).strip("/")
         cleaned = "/".join(part.strip() for part in cleaned.split("/") if part.strip())
+        candidate = cleaned[:-3] if cleaned.lower().endswith(".md") else cleaned
+        return cleaned, candidate
+
+    def _resolve_title_row(self, conn: sqlite3.Connection, ref: str) -> sqlite3.Row | None:
+        cleaned, candidate = self._clean_title_ref(ref)
         if not cleaned:
             return None
         row = conn.execute("SELECT * FROM titles WHERE id = ?", (cleaned,)).fetchone()
@@ -828,7 +835,6 @@ class MakuloreRepository:
             return row
 
         # Try full path match (without trailing .md if passed)
-        candidate = cleaned[:-3] if cleaned.lower().endswith(".md") else cleaned
         if "/" in candidate:
             folder_part, slug_part = candidate.rsplit("/", 1)
             row = conn.execute(
@@ -904,38 +910,109 @@ class MakuloreRepository:
             raise ForbiddenError(f"You can only {action} your own ask trace")
         return row
 
-    def create_title(self, data: TitleCreate) -> TitleDetail:
+    def _folder_exists(
+        self,
+        conn: sqlite3.Connection,
+        norm_path: str,
+        *,
+        allow_root: bool = True,
+        active_only: bool = False,
+    ) -> bool:
+        if not norm_path:
+            return allow_root
+        f_clause, f_params = _folder_subtree_filter("path", norm_path)
+        if (
+            conn.execute(
+                f"SELECT 1 FROM folders WHERE {f_clause} LIMIT 1",
+                f_params,
+            ).fetchone()
+            is not None
+        ):
+            return True
+        return self._count_folder_titles(conn, norm_path, active_only=active_only) > 0
+
+    def _validate_existing_non_root_folder(
+        self, conn: sqlite3.Connection, norm_folder: str
+    ) -> str | None:
+        if not norm_folder:
+            return "Root folder is not allowed; choose an existing folder created by an admin."
+        if not self._folder_exists(conn, norm_folder, allow_root=False, active_only=True):
+            return (
+                f"Folder {norm_folder!r} does not exist. Choose an existing folder or ask an admin to create it."
+            )
+        return None
+
+    def _create_title_in_conn(
+        self,
+        conn: sqlite3.Connection,
+        data: TitleCreate,
+        *,
+        actor: str = "system",
+        created_at: str | None = None,
+        require_existing_folder: bool = False,
+    ) -> tuple[str, str]:
         folder_path = normalize_folder_path(data.folder_path)
         slug = normalize_slug(data.slug or data.name)
         if folder_path == "" and slug == "batch":
             raise ValidationError(
                 "Root-level slug 'batch' is reserved; choose a different slug or place it inside a folder"
             )
+        if require_existing_folder:
+            folder_err = self._validate_existing_non_root_folder(conn, folder_path)
+            if folder_err is not None:
+                raise ValidationError(folder_err)
         tid = str(uuid.uuid4())
-        now = utc_now()
+        now = created_at or utc_now()
+        clean_name = data.name.strip()
+        fpath = full_title_path(folder_path, slug)
         try:
-            with self.db.connection() as conn:
-                conn.execute(
-                    """
-                    INSERT INTO titles (id, folder_path, slug, name, description, system_prompt, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        tid,
-                        folder_path,
-                        slug,
-                        data.name.strip(),
-                        data.description.strip(),
-                        data.system_prompt.strip(),
-                        now,
-                        now,
-                    ),
-                )
-                self._fts_upsert_title(conn, tid)
+            conn.execute(
+                """
+                INSERT INTO titles (id, folder_path, slug, name, description, system_prompt, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    tid,
+                    folder_path,
+                    slug,
+                    clean_name,
+                    data.description.strip(),
+                    data.system_prompt.strip(),
+                    now,
+                    now,
+                ),
+            )
         except sqlite3.IntegrityError as exc:
-            raise ConflictError(
-                f"Title at path {full_title_path(folder_path, slug)!r} already exists"
-            ) from exc
+            raise ConflictError(f"Title at path {fpath!r} already exists") from exc
+        self._log_curation_event(
+            conn,
+            title_id=tid,
+            record_uuid=None,
+            entity_type="title",
+            entity_id=tid,
+            action="created",
+            actor=actor,
+            summary=f"Created Title {fpath}",
+            changes={"full_path": fpath, "name": clean_name},
+            created_at=now,
+        )
+        self._fts_upsert_title(conn, tid)
+        return tid, fpath
+
+    def create_title(
+        self,
+        data: TitleCreate,
+        *,
+        actor: str = "system",
+        require_existing_folder: bool = False,
+    ) -> TitleDetail:
+        with self.db.connection() as conn:
+            tid, _ = self._create_title_in_conn(
+                conn,
+                data,
+                actor=actor,
+                require_existing_folder=require_existing_folder,
+            )
         return self.get_title_by_ref(tid)
 
     def get_title_by_ref(self, ref: str, include_inactive: bool = False) -> TitleDetail:
@@ -1414,23 +1491,7 @@ class MakuloreRepository:
                     title_count=t_count,
                     updated_at=row["updated_at"],
                 )
-            has_descendant = False
-            if norm_path:
-                any_title = t_count > 0 or (
-                    self._count_folder_titles(conn, norm_path, active_only=False) > 0
-                )
-                if not any_title:
-                    f_clause, f_params = _folder_subtree_filter("path", norm_path)
-                    has_descendant = (
-                        conn.execute(
-                            f"SELECT 1 FROM folders WHERE {f_clause} LIMIT 1",
-                            f_params,
-                        ).fetchone()
-                        is not None
-                    )
-            else:
-                any_title = True
-            if any_title or has_descendant:
+            if self._folder_exists(conn, norm_path):
                 return FolderDetail(
                     path=norm_path,
                     description="",
@@ -2588,27 +2649,207 @@ class MakuloreRepository:
             title_full_path=full_title_path(row["folder_path"], row["slug"]),
         )
 
+    def _resolve_plan_title(
+        self,
+        conn: sqlite3.Connection,
+        ref: str,
+        *,
+        proposed_by_path: dict[str, ValidationTitleResult],
+        proposed_by_slug: dict[str, list[ValidationTitleResult]],
+        invalid_proposed_paths: set[str],
+        invalid_proposed_slugs: dict[str, list[str]],
+    ) -> tuple[sqlite3.Row | None, ValidationTitleResult | None, str | None]:
+        """Resolve an ingestion entry title_ref against existing DB titles and proposed new_titles."""
+        cleaned, candidate = self._clean_title_ref(ref)
+        if not cleaned:
+            return None, None, f"Title {ref!r} does not exist"
+
+        def _check_row(
+            row: sqlite3.Row,
+        ) -> tuple[sqlite3.Row | None, ValidationTitleResult | None, str | None]:
+            if row["status"] == "archived":
+                return (
+                    None,
+                    None,
+                    f"Title {ref!r} is archived and cannot accept new records",
+                )
+            return row, None, None
+
+        if "/" in candidate:
+            row = self._resolve_title_row(conn, ref)
+            if row is not None:
+                return _check_row(row)
+            folder_part, slug_part = candidate.rsplit("/", 1)
+            norm_key = f"{folder_part.lower()}/{slug_part.lower()}"
+            if norm_key in proposed_by_path:
+                return None, proposed_by_path[norm_key], None
+            if norm_key in invalid_proposed_paths:
+                return None, None, f"Proposed title {norm_key!r} failed validation"
+            return None, None, f"Title {ref!r} does not exist"
+
+        # 1. Exact UUID match against existing DB titles
+        by_id = conn.execute("SELECT * FROM titles WHERE id = ?", (cleaned,)).fetchone()
+        if by_id is not None:
+            return _check_row(by_id)
+
+        slug_lower = candidate.lower()
+        # 2. Active root match in existing DB titles
+        root_row = conn.execute(
+            "SELECT * FROM titles WHERE folder_path = '' AND slug = ? AND status = 'active'",
+            (slug_lower,),
+        ).fetchone()
+        if root_row is not None:
+            return root_row, None, None
+
+        # 3. Bare slug across active existing + proposed titles
+        active_rows = conn.execute(
+            "SELECT * FROM titles WHERE slug = ? AND status = 'active'",
+            (slug_lower,),
+        ).fetchall()
+        prop_matches = proposed_by_slug.get(slug_lower, [])
+        total_active = len(active_rows) + len(prop_matches)
+        if total_active == 1:
+            if active_rows:
+                return active_rows[0], None, None
+            return None, prop_matches[0], None
+        if total_active > 1:
+            paths = [
+                full_title_path(r["folder_path"], r["slug"]) for r in active_rows
+            ] + [p.full_path for p in prop_matches]
+            return (
+                None,
+                None,
+                f"Ambiguous title reference {ref!r}; matches: {', '.join(paths)}",
+            )
+
+        # 4. Fallback to archived titles in DB (matching _resolve_title_row)
+        try:
+            fallback_row = self._resolve_title_row(conn, ref)
+        except ValidationError as exc:
+            return None, None, str(exc)
+        if fallback_row is not None:
+            return _check_row(fallback_row)
+
+        if slug_lower in invalid_proposed_slugs:
+            bad_paths = ", ".join(invalid_proposed_slugs[slug_lower])
+            return None, None, f"Proposed title {bad_paths!r} failed validation"
+
+        return None, None, f"Title {ref!r} does not exist"
+
     def validate_plan(self, plan: IngestionPlan) -> ValidationReport:
         errors: list[str] = []
+        warnings: list[str] = []
+        new_title_results: list[ValidationTitleResult] = []
         results: list[ValidationEntryResult] = []
         valid_source_refs = {"primary", *(a.ref_id for a in plan.source.attachments)}
 
         with self.db.readonly() as conn:
+            proposed_by_path: dict[str, ValidationTitleResult] = {}
+            proposed_by_slug: dict[str, list[ValidationTitleResult]] = {}
+            invalid_proposed_paths: set[str] = set()
+            invalid_proposed_slugs: dict[str, list[str]] = {}
+            seen_proposed_paths: set[str] = set()
+
+            for nt_idx, nt in enumerate(plan.new_titles):
+                nt_error: str | None = None
+                norm_folder = nt.folder_path.strip()
+                norm_slug = (nt.slug or nt.name).strip()
+                fpath = ""
+                try:
+                    norm_folder = normalize_folder_path(nt.folder_path)
+                    norm_slug = normalize_slug(nt.slug or nt.name)
+                    fpath = full_title_path(norm_folder, norm_slug)
+                except ValidationError as exc:
+                    nt_error = str(exc)
+
+                if nt_error is None:
+                    folder_err = self._validate_existing_non_root_folder(conn, norm_folder)
+                    if folder_err is not None:
+                        nt_error = folder_err
+                    elif fpath in seen_proposed_paths:
+                        nt_error = f"Duplicate proposed title path {fpath!r} within the same plan"
+                    else:
+                        existing_row = conn.execute(
+                            "SELECT status FROM titles WHERE folder_path = ? AND slug = ?",
+                            (norm_folder, norm_slug),
+                        ).fetchone()
+                        if existing_row is not None:
+                            if str(existing_row["status"]) == "archived":
+                                nt_error = (
+                                    f"Title at path {fpath!r} already exists (archived); restore it or choose a different path"
+                                )
+                            else:
+                                nt_error = f"Title at path {fpath!r} already exists"
+
+                if nt_error is not None:
+                    errors.append(f"New Title #{nt_idx + 1}: {nt_error}")
+                    if fpath:
+                        invalid_proposed_paths.add(fpath)
+                        invalid_proposed_slugs.setdefault(norm_slug, []).append(fpath)
+                    new_title_results.append(
+                        ValidationTitleResult(
+                            index=nt_idx,
+                            folder_path=norm_folder,
+                            slug=norm_slug,
+                            full_path=fpath or norm_slug,
+                            name=nt.name.strip(),
+                            description=nt.description.strip(),
+                            system_prompt=nt.system_prompt.strip(),
+                            status="ERROR",
+                            error=nt_error,
+                        )
+                    )
+                    continue
+
+                seen_proposed_paths.add(fpath)
+                nt_res = ValidationTitleResult(
+                    index=nt_idx,
+                    folder_path=norm_folder,
+                    slug=norm_slug,
+                    full_path=fpath,
+                    name=nt.name.strip(),
+                    description=nt.description.strip(),
+                    system_prompt=nt.system_prompt.strip(),
+                    status="NEW",
+                )
+                new_title_results.append(nt_res)
+                proposed_by_path[fpath] = nt_res
+                proposed_by_slug.setdefault(norm_slug, []).append(nt_res)
+
             if not plan.entries:
                 errors.append("Ingestion plan must contain at least 1 entry.")
 
             seen_supersedes: set[str] = set()
+            referenced_proposed_paths: set[str] = set()
             for idx, entry in enumerate(plan.entries):
                 entry_error: str | None = None
-                title_row: sqlite3.Row | None = None
-                try:
-                    title_row = self._resolve_title_row(conn, entry.title_ref)
-                    if title_row is None:
-                        entry_error = f"Title {entry.title_ref!r} does not exist"
-                    elif title_row["status"] == "archived":
-                        entry_error = f"Title {entry.title_ref!r} is archived and cannot accept new records"
-                except ValidationError as exc:
-                    entry_error = str(exc)
+                title_row, proposed_title, title_err = self._resolve_plan_title(
+                    conn,
+                    entry.title_ref,
+                    proposed_by_path=proposed_by_path,
+                    proposed_by_slug=proposed_by_slug,
+                    invalid_proposed_paths=invalid_proposed_paths,
+                    invalid_proposed_slugs=invalid_proposed_slugs,
+                )
+                if title_err is not None:
+                    entry_error = title_err
+
+                res_title_id: str | None = None
+                res_title_path: str | None = None
+                res_title_name: str | None = None
+                res_title_status: Literal["EXISTING", "NEW", "ERROR"] = "ERROR"
+                if proposed_title is not None:
+                    referenced_proposed_paths.add(proposed_title.full_path)
+                    res_title_path = proposed_title.full_path
+                    res_title_name = proposed_title.name
+                    res_title_status = "NEW"
+                elif title_row is not None:
+                    res_title_id = title_row["id"]
+                    res_title_path = full_title_path(
+                        title_row["folder_path"], title_row["slug"]
+                    )
+                    res_title_name = title_row["name"]
+                    res_title_status = "EXISTING"
 
                 if entry.source_ref not in valid_source_refs:
                     msg = f"Unknown source_ref {entry.source_ref!r}"
@@ -2636,82 +2877,75 @@ class MakuloreRepository:
                         msg = f"supersedes_uuid {entry.supersedes_uuid!r} belongs to an archived Title"
                         entry_error = f"{entry_error}; {msg}" if entry_error else msg
 
-                if entry_error or title_row is None:
-                    errors.append(f"Entry #{idx + 1}: {entry_error}")
-                    results.append(
-                        ValidationEntryResult(
-                            index=idx,
-                            heading_path=entry.heading_path,
-                            heading_status="ERROR",
-                            content_md=entry.content_md,
-                            locator=entry.locator,
-                            supersedes_uuid=entry.supersedes_uuid,
-                            source_ref=entry.source_ref,
-                            error=entry_error,
-                        )
-                    )
-                    continue
-
-                # Check heading path existence
-                parent_id: str | None = None
+                res_heading_path = entry.heading_path
+                res_heading_status: Literal["EXISTING", "NEW", "ERROR"] = "ERROR"
                 existing_depth = 0
                 new_segments: list[str] = []
-                blank_segment = False
-                for seg in entry.heading_path:
-                    cleaned = seg.strip()
-                    if not cleaned:
-                        blank_segment = True
-                        break
-                    if new_segments:
-                        new_segments.append(cleaned)
-                        continue
-                    h_row = self._find_heading_child(conn, title_row["id"], parent_id, cleaned)
-                    if h_row is not None:
-                        parent_id = h_row["id"]
-                        existing_depth += 1
-                    else:
-                        new_segments.append(cleaned)
+                final_error = entry_error
 
-                if blank_segment or (not existing_depth and not new_segments):
-                    err_msg = "Heading segment cannot be blank"
-                    errors.append(f"Entry #{idx + 1}: {err_msg}")
-                    results.append(
-                        ValidationEntryResult(
-                            index=idx,
-                            heading_path=entry.heading_path,
-                            heading_status="ERROR",
-                            content_md=entry.content_md,
-                            locator=entry.locator,
-                            supersedes_uuid=entry.supersedes_uuid,
-                            source_ref=entry.source_ref,
-                            error=err_msg,
+                if final_error or (title_row is None and proposed_title is None):
+                    errors.append(f"Entry #{idx + 1}: {final_error}")
+                else:
+                    # Check heading path existence
+                    parent_id: str | None = None
+                    blank_segment = False
+                    for seg in entry.heading_path:
+                        cleaned = seg.strip()
+                        if not cleaned:
+                            blank_segment = True
+                            break
+                        if proposed_title is not None or new_segments:
+                            new_segments.append(cleaned)
+                            continue
+                        assert title_row is not None
+                        h_row = self._find_heading_child(
+                            conn, title_row["id"], parent_id, cleaned
                         )
-                    )
-                    continue
+                        if h_row is not None:
+                            parent_id = h_row["id"]
+                            existing_depth += 1
+                        else:
+                            new_segments.append(cleaned)
+
+                    if blank_segment or (not existing_depth and not new_segments):
+                        final_error = "Heading segment cannot be blank"
+                        errors.append(f"Entry #{idx + 1}: {final_error}")
+                        existing_depth = 0
+                        new_segments = []
+                    else:
+                        res_heading_path = [s.strip() for s in entry.heading_path]
+                        res_heading_status = "NEW" if new_segments else "EXISTING"
 
                 results.append(
                     ValidationEntryResult(
                         index=idx,
-                        title_id=title_row["id"],
-                        title_full_path=full_title_path(
-                            title_row["folder_path"], title_row["slug"]
-                        ),
-                        title_name=title_row["name"],
-                        heading_path=[s.strip() for s in entry.heading_path],
-                        heading_status="NEW" if new_segments else "EXISTING",
+                        title_id=res_title_id,
+                        title_full_path=res_title_path,
+                        title_name=res_title_name,
+                        title_status=res_title_status,
+                        heading_path=res_heading_path,
+                        heading_status=res_heading_status,
                         existing_depth=existing_depth,
                         new_segments=new_segments,
                         content_md=entry.content_md,
                         locator=entry.locator,
                         supersedes_uuid=entry.supersedes_uuid,
                         source_ref=entry.source_ref,
+                        error=final_error,
                     )
                 )
+
+            for nt_res in new_title_results:
+                if nt_res.status == "NEW" and nt_res.full_path not in referenced_proposed_paths:
+                    warnings.append(
+                        f"Proposed new title {nt_res.full_path!r} is not targeted by any entry."
+                    )
 
         return ValidationReport(
             valid=len(errors) == 0,
             errors=errors,
-            warnings=[],
+            warnings=warnings,
+            new_titles=new_title_results,
             entries=results,
         )
 
@@ -2722,6 +2956,7 @@ class MakuloreRepository:
             raise ValidationError("Commit request must contain at least 1 entry.")
 
         affected_title_ids: set[str] = set()
+        created_titles: list[str] = []
         created_headings: list[str] = []
         created_records: list[RecordWithTitle] = []
         superseded_uuids: list[str] = []
@@ -2763,6 +2998,18 @@ class MakuloreRepository:
             explicit_sup_set = set(sup_targets)
 
             now = utc_now()
+
+            # Atomically create any proposed new Titles (must belong to existing folders)
+            for nt in req.new_titles:
+                tid, fpath = self._create_title_in_conn(
+                    conn,
+                    nt,
+                    actor=ingested_by,
+                    created_at=now,
+                    require_existing_folder=True,
+                )
+                created_titles.append(fpath)
+                affected_title_ids.add(tid)
 
             # Apply re-ingestion policy before inserting new records (active Titles only)
             if req.reingest_mode in {"supersede_previous", "replace_previous"}:
@@ -2955,6 +3202,7 @@ class MakuloreRepository:
         return (
             CommitResponse(
                 primary_source_uuid=req.primary_source_uuid,
+                created_titles=created_titles,
                 created_headings=created_headings,
                 created_records=created_records,
                 affected_titles=sorted(affected_title_ids),

@@ -45,6 +45,7 @@ from makulore.models import (
     ReingestMode,
     SourceChunk,
     SourceUrlCreate,
+    TitleCreate,
     TitleExtractionContext,
     ValidationReport,
 )
@@ -261,12 +262,18 @@ def build_plan_from_template(
     plan_template_path: Path,
     entries: list[IngestionPlanEntry] | list[dict[str, Any]],
     *,
+    new_titles: list[TitleCreate] | list[dict[str, Any]] | None = None,
     reingest_mode: ReingestMode | None = None,
 ) -> IngestionPlan:
-    """Hydrate a full IngestionPlan from a staged plan_template.json and compact entries."""
+    """Hydrate a full IngestionPlan from a staged plan_template.json, optional new_titles, and compact entries."""
     plan = IngestionPlan.model_validate_json(
         plan_template_path.read_text(encoding="utf-8-sig")
     )
+    if new_titles is not None:
+        plan.new_titles = [
+            nt if isinstance(nt, TitleCreate) else TitleCreate.model_validate(nt)
+            for nt in new_titles
+        ]
     plan.entries = [
         e if isinstance(e, IngestionPlanEntry) else IngestionPlanEntry.model_validate(e)
         for e in entries
@@ -289,19 +296,46 @@ def render_plan_preview(
         or plan.source.title
         or "(source)"
     )
-    con.print(
-        Panel.fit(
-            f"[bold]Source:[/bold] {rich_escape(src_label)} ({rich_escape(plan.source.source_type)})\n"
-            f"[bold]Re-ingest mode:[/bold] {rich_escape(plan.reingest_mode)}\n"
-            f"[bold]Entries:[/bold] {len(plan.entries)}",
-            title="Makulore Ingestion Preview",
-        )
-    )
+    summary_lines = [
+        f"[bold]Source:[/bold] {rich_escape(src_label)} ({rich_escape(plan.source.source_type)})",
+        f"[bold]Re-ingest mode:[/bold] {rich_escape(plan.reingest_mode)}",
+    ]
+    if plan.new_titles:
+        summary_lines.append(f"[bold]Proposed new titles:[/bold] {len(plan.new_titles)}")
+    summary_lines.append(f"[bold]Entries:[/bold] {len(plan.entries)}")
+    con.print(Panel.fit("\n".join(summary_lines), title="Makulore Ingestion Preview"))
 
     for warn in report.warnings:
         con.print(f"[yellow]Warning:[/yellow] {rich_escape(warn)}")
     for err in report.errors:
         con.print(f"[red]Error:[/red] {rich_escape(err)}")
+
+    if report.new_titles:
+        nt_table = Table(title="Proposed New Titles", show_header=True, header_style="bold")
+        nt_table.add_column("#", width=3)
+        nt_table.add_column("Path", style="cyan")
+        nt_table.add_column("Name")
+        nt_table.add_column("Folder")
+        nt_table.add_column("Status")
+        nt_table.add_column("Description")
+        for nt in report.new_titles:
+            nt_badge = (
+                "[yellow]NEW TITLE[/yellow]" if nt.status == "NEW" else "[red]ERROR[/red]"
+            )
+            nt_note = (
+                nt.error
+                if nt.status == "ERROR" and nt.error
+                else (nt.description or nt.error or "")
+            )
+            nt_table.add_row(
+                str(nt.index + 1),
+                rich_escape(nt.full_path),
+                rich_escape(nt.name),
+                rich_escape(nt.folder_path or "(root)"),
+                nt_badge,
+                rich_escape(truncate_text(nt_note, 80)),
+            )
+        con.print(nt_table)
 
     if not report.entries:
         return
@@ -319,6 +353,9 @@ def render_plan_preview(
             "NEW": "[yellow]NEW[/yellow]",
             "ERROR": "[red]ERROR[/red]",
         }[entry.heading_status]
+        title_label = rich_escape(entry.title_full_path or "(unresolved)")
+        if entry.title_status == "NEW":
+            title_label = f"[yellow][NEW TITLE][/yellow] {title_label}"
         h_path = " > ".join(entry.heading_path)
         preview = truncate_text(entry.content_md, 100)
         if entry.locator:
@@ -327,7 +364,7 @@ def render_plan_preview(
             preview += f" (supersedes {entry.supersedes_uuid[:8]})"
         table.add_row(
             str(entry.index + 1),
-            rich_escape(entry.title_full_path or "(unresolved)"),
+            title_label,
             rich_escape(h_path),
             badge,
             rich_escape(preview),
@@ -526,6 +563,7 @@ def commit_plan(
         CommitRequest(
             primary_source_uuid=primary_src_uuid,
             reingest_mode=active_plan.reingest_mode,
+            new_titles=active_plan.new_titles,
             entries=commit_entries,
         )
     )
@@ -552,9 +590,14 @@ def commit_plan(
     except (OSError, ValueError):
         pass
     if not quiet:
+        title_note = (
+            f"new titles: {len(result.created_titles)}, "
+            if result.created_titles
+            else ""
+        )
         con.print(
             f"[green]Committed {len(result.created_records)} record(s)[/green] "
             f"from source [bold]{result.primary_source_uuid}[/bold] "
-            f"(new headings: {len(result.created_headings)})."
+            f"({title_note}new headings: {len(result.created_headings)})."
         )
     return result

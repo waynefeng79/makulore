@@ -220,6 +220,15 @@ def _require_web_admin(request: Request, user: UserPublic | None) -> UserPublic:
     return actor
 
 
+def _require_web_author_page(
+    request: Request, user: UserPublic | None
+) -> RedirectResponse | None:
+    if user is None:
+        return _login_redirect(request)
+    _require_web_author(request, user)
+    return None
+
+
 def _require_web_admin_page(
     request: Request, user: UserPublic | None
 ) -> RedirectResponse | None:
@@ -704,10 +713,14 @@ def quick_create_title_submit(
     repo: MakuloreRepository = Depends(get_repo),
     sync: MarkdownSyncManager = Depends(get_sync),
 ) -> RedirectResponse:
-    _require_web_admin(request, user)
+    actor = _require_web_author(request, user)
     target = _safe_return_to(return_to, "/manage/titles")
     try:
-        created = repo.create_title(TitleCreate(name=name, folder_path=folder_path))
+        created = repo.create_title(
+            TitleCreate(name=name, folder_path=folder_path),
+            actor=_actor_label(actor),
+            require_existing_folder=(actor.role != "admin"),
+        )
     except (ValidationError, PydanticValidationError, ConflictError) as exc:
         return RedirectResponse(
             url=_redirect_with_param(target, "error", str(exc)),
@@ -722,20 +735,41 @@ def quick_create_title_submit(
     return RedirectResponse(url=dest, status_code=status.HTTP_303_SEE_OTHER)
 
 
-@router.get("/manage/titles/new", response_class=HTMLResponse)
-def new_title_form(
+def _render_new_title_form(
     request: Request,
-    user: UserPublic | None = Depends(get_current_user_optional),
-) -> Response:
-    if (redir := _require_web_admin_page(request, user)) is not None:
-        return redir
+    user: UserPublic | None,
+    repo: MakuloreRepository,
+    *,
+    error: str = "",
+    form_values: dict[str, str] | None = None,
+    status_code: int = 200,
+) -> HTMLResponse:
+    catalog, folders = repo.get_navigation_data()
     ctx = _base_context(
         request,
         user,
         page_title="New Title - Makulore",
-        extra={"title_obj": None, "error": ""},
+        catalog=catalog,
+        folders=folders,
+        extra={
+            "title_obj": None,
+            "error": error,
+            "existing_folders": [f.path for f in folders if f.path],
+            "form_values": form_values or {},
+        },
     )
-    return templates.TemplateResponse(request, "title_form.html", ctx)
+    return templates.TemplateResponse(request, "title_form.html", ctx, status_code=status_code)
+
+
+@router.get("/manage/titles/new", response_class=HTMLResponse)
+def new_title_form(
+    request: Request,
+    user: UserPublic | None = Depends(get_current_user_optional),
+    repo: MakuloreRepository = Depends(get_repo),
+) -> Response:
+    if (redir := _require_web_author_page(request, user)) is not None:
+        return redir
+    return _render_new_title_form(request, user, repo)
 
 
 @router.post("/manage/titles/new")
@@ -750,7 +784,7 @@ def create_title_submit(
     repo: MakuloreRepository = Depends(get_repo),
     sync: MarkdownSyncManager = Depends(get_sync),
 ) -> Response:
-    _require_web_admin(request, user)
+    actor = _require_web_author(request, user)
     try:
         created = repo.create_title(
             TitleCreate(
@@ -759,16 +793,25 @@ def create_title_submit(
                 slug=slug,
                 description=description,
                 system_prompt=system_prompt,
-            )
+            ),
+            actor=_actor_label(actor),
+            require_existing_folder=(actor.role != "admin"),
         )
     except (ValidationError, PydanticValidationError, ConflictError) as exc:
-        ctx = _base_context(
+        return _render_new_title_form(
             request,
             user,
-            page_title="New Title - Makulore",
-            extra={"title_obj": None, "error": str(exc)},
+            repo,
+            error=str(exc),
+            form_values={
+                "name": name,
+                "folder_path": folder_path,
+                "slug": slug,
+                "description": description,
+                "system_prompt": system_prompt,
+            },
+            status_code=400,
         )
-        return templates.TemplateResponse(request, "title_form.html", ctx, status_code=400)
 
     sync.write_title(created)
     return RedirectResponse(url=f"/kb/{created.full_path}", status_code=status.HTTP_303_SEE_OTHER)

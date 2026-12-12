@@ -371,9 +371,13 @@ def create_title(
     payload: TitleCreate,
     repo: MakuloreRepository = Depends(get_repo),
     sync: MarkdownSyncManager = Depends(get_sync),
-    _: UserPublic = Depends(require_admin),
+    user: UserPublic = Depends(require_author),
 ) -> TitleDetail:
-    created = repo.create_title(payload)
+    created = repo.create_title(
+        payload,
+        actor=_actor_label(user),
+        require_existing_folder=(user.role != "admin"),
+    )
     sync.write_title(created)
     return created
 

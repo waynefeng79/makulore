@@ -335,6 +335,7 @@ class IngestionSourceSpec(BaseModel):
 class IngestionPlan(BaseModel):
     source: IngestionSourceSpec
     reingest_mode: ReingestMode = "append"
+    new_titles: list[TitleCreate] = Field(default_factory=list)
     entries: list[IngestionPlanEntry] = Field(default_factory=list)
 
 
@@ -355,7 +356,20 @@ class CommitEntryPayload(BaseModel):
 class CommitRequest(BaseModel):
     primary_source_uuid: str
     reingest_mode: ReingestMode = "append"
+    new_titles: list[TitleCreate] = Field(default_factory=list)
     entries: list[CommitEntryPayload] = Field(min_length=1)
+
+
+class ValidationTitleResult(BaseModel):
+    index: int
+    folder_path: str
+    slug: str
+    full_path: str
+    name: str
+    description: str = ""
+    system_prompt: str = ""
+    status: Literal["NEW", "ERROR"]
+    error: str | None = None
 
 
 class ValidationEntryResult(BaseModel):
@@ -363,6 +377,7 @@ class ValidationEntryResult(BaseModel):
     title_id: str | None = None
     title_full_path: str | None = None
     title_name: str | None = None
+    title_status: Literal["EXISTING", "NEW", "ERROR"] = "EXISTING"
     heading_path: list[str]
     heading_status: Literal["EXISTING", "NEW", "ERROR"]
     existing_depth: int = 0
@@ -378,11 +393,13 @@ class ValidationReport(BaseModel):
     valid: bool
     errors: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+    new_titles: list[ValidationTitleResult] = Field(default_factory=list)
     entries: list[ValidationEntryResult] = Field(default_factory=list)
 
 
 class CommitResponse(BaseModel):
     primary_source_uuid: str
+    created_titles: list[str] = Field(default_factory=list)
     created_headings: list[str] = Field(default_factory=list)
     created_records: list[RecordWithTitle] = Field(default_factory=list)
     affected_titles: list[str] = Field(default_factory=list)
