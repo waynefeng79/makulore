@@ -57,6 +57,7 @@ For each returned Title context (and only the chunks that matched it):
 2. Write short, precise, self-contained atomic Markdown `content_md` records:
    - Start each record with a short, descriptive name in bold on its own line, followed by a blank line and the record body. Use the name as a label inside `content_md`, not as a `heading path` segment.
    - Summarize key facts, decisions, conclusions, and exact identifiers/numbers/commands rather than copying long prose, raw logs, full tables, or boilerplate — the full original content is preserved in the linked Source, so leave verbose details there unless `effective_system_prompt` explicitly requires verbatim retention.
+   - When the body covers multiple parallel factors, findings, or conditions about the same topic, use a Markdown bullet list with one point per item. Use a numbered list only when order matters. Keep a single point in short prose rather than forcing a list and keep unrelated facts in separate records.
    - Include a specific `locator` when applicable (e.g., `"Page 4"`, `"Slide 7"`, `"Sheet: Limits"`, `"Attachment: spec.pdf"` — or the chunk's `locator`) so readers can jump back to the underlying detail in the source.
 3. Assign `heading_path` (e.g. `["Architecture", "Authentication"]` or `["Deployment"]`):
    - Use headings for shared topics. Keep distinct records as separate entries and give them the same `heading_path` when they belong to the same topic. For example, `**Canary rollout**` and `**Rollback procedure**` can be separate records under `["Deployment"]` within the same Title.
@@ -71,7 +72,7 @@ For each returned Title context (and only the chunks that matched it):
    - *(CLI fallback: update `entries` in `plan_template_path` and run `makulore ingest validate "<plan_template_path>" --json`)*
 2. Present a numbered preview in chat showing:
    - Source (and duplicate warning if applicable)
-   - Each entry's target **Title**, **Heading Path** marked `[EXISTING]` or `[NEW]`, **Record content**, `locator`, and any `supersedes_uuid`
+   - Each entry's target **Title**, **Heading Path** marked `[EXISTING]` or `[NEW]`, **Record content** (preserving any lists), `locator`, and any `supersedes_uuid`
    - Ask the user to confirm or request edits (reassigning Title/Heading, editing/splitting/dropping records, or—if authenticated as an admin in token mode—updating a Title's `description`/`system_prompt` via `update_title` / `makulore titles update`, archiving, or restoring).
 3. Apply any requested edits, re-validate if changed, and commit once confirmed (or immediately if the user explicitly requested hands-free batch ingestion):
    - Call MCP tool `commit_ingestion_plan(plan_template_path="<plan_template_path>", reingest_mode="append", entries=[...])` *(or `plan_json={...}` / `plan_file_path="<plan_path>"`)*
