@@ -255,11 +255,16 @@ def _require_web_admin_page(
 
 
 def _set_session_cookie(
-    resp: Response, request: Request, auth: AuthService, user_id: str
+    resp: Response,
+    request: Request,
+    auth: AuthService,
+    user_id: str,
+    *,
+    token_id: str | None = None,
 ) -> None:
     resp.set_cookie(
         SESSION_COOKIE_NAME,
-        auth.sign_session(user_id),
+        auth.sign_session(user_id, token_id=token_id),
         max_age=SESSION_MAX_AGE,
         httponly=True,
         samesite="lax",
@@ -331,8 +336,11 @@ def login_submit(
     auth: AuthService = Depends(get_auth_service),
 ) -> Response:
     found: UserPublic | None = None
+    login_token_id: str | None = None
     if token.strip():
-        found = repo.authenticate_token(token.strip())
+        tok_res = repo.authenticate_token_with_id(token.strip())
+        if tok_res is not None:
+            found, login_token_id = tok_res
     elif username.strip() and password:
         found = repo.verify_user_credentials(username.strip(), password)
 
@@ -350,7 +358,7 @@ def login_submit(
 
     safe_next = _safe_return_to(next, "/")
     resp = RedirectResponse(url=safe_next, status_code=status.HTTP_303_SEE_OTHER)
-    _set_session_cookie(resp, request, auth, found.id)
+    _set_session_cookie(resp, request, auth, found.id, token_id=login_token_id)
     return resp
 
 
@@ -1321,6 +1329,7 @@ def account_page(
         },
     )
     resp = templates.TemplateResponse(request, "account.html", ctx)
+    resp.headers["Cache-Control"] = "no-store"
     if clear_flash:
         resp.delete_cookie(FLASH_TOKEN_COOKIE_NAME)
     return resp
@@ -1544,6 +1553,7 @@ def edit_user_form(
         },
     )
     resp = templates.TemplateResponse(request, "user_form.html", ctx)
+    resp.headers["Cache-Control"] = "no-store"
     if clear_flash:
         resp.delete_cookie(FLASH_TOKEN_COOKIE_NAME)
     return resp

@@ -10,6 +10,7 @@ import re
 import shutil
 import tempfile
 import uuid
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
@@ -75,6 +76,7 @@ from makulore.models import (
 )
 from makulore.parsers._utils import sanitize_filename
 from makulore.server.auth import (
+    get_current_user_optional,
     is_trusted_user,
     require_admin,
     require_author,
@@ -159,7 +161,10 @@ def _resolve_duplicate_source(
 def health(
     config: ServerConfig = Depends(get_config),
     repo: MakuloreRepository = Depends(get_repo),
+    user: UserPublic | None = Depends(get_current_user_optional),
 ) -> dict[str, Any]:
+    if user is None and not config.allow_anon_read:
+        return {"status": "ok"}
     return {
         "status": "ok",
         "auth_mode": config.auth_mode,
@@ -561,6 +566,14 @@ def upload_source(
         except ValueError:
             pass
 
+    if len(metadata_json.encode("utf-8")) > 1_048_576:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="metadata_json exceeds maximum allowed size of 1 MiB",
+        )
+    if len(parsed_markdown.encode("utf-8")) > 20 * 1024 * 1024:
+        _raise_upload_too_large()
+
     cleaned_canonical = (canonical_url or "").strip() or None
     try:
         metadata = json.loads(metadata_json) if metadata_json.strip() else {}
@@ -607,7 +620,8 @@ def upload_source(
             relpath = f"{existing.uuid}/{safe_name}"
             dest = (config.uploads_dir / existing.uuid / safe_name).resolve()
             dest.parent.mkdir(parents=True, exist_ok=True)
-            staged_path = dest.parent / f".staging_{uuid.uuid4().hex}"
+            staged_path: Path | None = dest.parent / f".staging_{uuid.uuid4().hex}"
+            assert staged_path is not None
             shutil.move(tmp_path, str(staged_path))
             tmp_path = None
             try:
@@ -626,13 +640,14 @@ def upload_source(
                     mime_type=guessed_mime,
                     size_bytes=total_size,
                 )
-            except Exception:
-                try:
-                    staged_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise
-            os.replace(staged_path, dest)
+                os.replace(staged_path, dest)
+                staged_path = None
+            finally:
+                if staged_path is not None:
+                    try:
+                        staged_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             if old_relpath and old_relpath != relpath:
                 delete_stored_source_file(config, old_relpath)
             if affected_titles:
@@ -834,13 +849,18 @@ def build_raw_source_response(
     disposition = "inline" if (not download and raw_mime in _SAFE_INLINE_MIMES) else "attachment"
     media_type = raw_mime if disposition == "inline" else "application/octet-stream"
     filename = str(src["original_filename"] or "") or target.name
+    resp_headers = {
+        "Content-Disposition": _safe_content_disposition(disposition, filename),
+        "X-Content-Type-Options": "nosniff",
+    }
+    if disposition == "inline":
+        resp_headers["Content-Security-Policy"] = (
+            "default-src 'none'; object-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'self'"
+        )
     return FileResponse(
         path=target,
         media_type=media_type,
-        headers={
-            "Content-Disposition": _safe_content_disposition(disposition, filename),
-            "X-Content-Type-Options": "nosniff",
-        },
+        headers=resp_headers,
     )
 
 

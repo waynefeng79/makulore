@@ -42,7 +42,7 @@ def sanitize_filename(
 def html_to_markdown(
     html: str,
     *,
-    strip_tags: tuple[str, ...] = ("script", "style", "noscript"),
+    strip_tags: tuple[str, ...] = ("script", "style", "noscript", "svg", "iframe", "template"),
     prefer_main: bool = False,
 ) -> tuple[str, str]:
     """Convert HTML into (page_title, markdown_body) stripping noisy tags."""
@@ -55,9 +55,16 @@ def html_to_markdown(
 
     for tag in soup(list(strip_tags)):
         tag.decompose()
+    for img in soup.find_all("img"):
+        src_val = str(img.get("src") or "").strip().lower()
+        if src_val.startswith("data:"):
+            img.decompose()
 
     if prefer_main:
-        target = soup.find("main") or soup.find("article") or soup.body or soup
+        target = soup.find("main")
+        if target is None:
+            articles = soup.find_all("article")
+            target = articles[0] if len(articles) == 1 else (soup.body or soup)
     else:
         target = soup.body or soup
     md_body = MarkdownConverter(heading_style="ATX").convert_soup(target).strip()

@@ -457,6 +457,8 @@ def test_audit_batch_parser_fixes(tmp_path: Path, monkeypatch) -> None:
             yield httpx.Response(200, request=req, headers={"content-type": "text/plain", "content-length": str(20 * 1024 * 1024)}, content=b"x")
         elif url == "https://example.com/bin":
             yield httpx.Response(200, request=req, headers={"content-type": "application/octet-stream"}, content=b"\x00\x01")
+        elif "/rest/api/" in url:
+            yield fake_get(url, **kwargs)
         else:
             yield httpx.Response(200, request=req, headers={"content-type": "text/plain"}, content=b"ok")
 
@@ -474,3 +476,78 @@ def test_audit_batch_parser_fixes(tmp_path: Path, monkeypatch) -> None:
         fetch_web_url("https://example.com/bin", cfg)
     with pytest.raises(ValueError, match="empty"):
         parse_stdin_url("https://example.com/empty", "   ")
+
+
+def test_parser_security_ssrf_redirects_zip_bomb_corrupt_and_html(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verify SSRF/redirect/userinfo blocks, OOXML zip-bomb & corrupt file wrapping, and HTML sanitization."""
+    import zipfile
+    from contextlib import contextmanager
+
+    import pytest
+
+    from makulore.parsers import parse_local_file
+    from makulore.parsers._utils import html_to_markdown
+    from makulore.parsers.office import MAX_OOXML_ENTRIES
+    from makulore.parsers.web import _origin_matches, fetch_generic_url
+
+    # 1. SSRF and embedded userinfo rejection
+    with pytest.raises(ValueError, match="Blocked unsafe"):
+        fetch_generic_url("http://127.0.0.1:8000/secret")
+    with pytest.raises(ValueError, match="Blocked unsafe"):
+        fetch_generic_url("http://169.254.169.254/latest/meta-data/")
+    with pytest.raises(ValueError, match="Credentials"):
+        fetch_generic_url("https://user:pass@example.com/doc")
+
+    assert _origin_matches("https://jira.example.com:443", "https://jira.example.com") is True
+    assert _origin_matches("https://jira.example.com:8443", "https://jira.example.com") is False
+
+    # 2. Redirect target SSRF block
+    @contextmanager
+    def redirect_stream(method: str, url: str, **kwargs):
+        req = httpx.Request(method, url)
+        if url == "https://example.com/redir":
+            yield httpx.Response(
+                302,
+                request=req,
+                headers={"location": "http://169.254.169.254/latest/meta-data/"},
+            )
+        else:
+            yield httpx.Response(200, request=req, text="should not reach")
+
+    monkeypatch.setattr(httpx, "stream", redirect_stream)
+    with pytest.raises(ValueError, match="Blocked unsafe"):
+        fetch_generic_url("https://example.com/redir")
+
+    # 3. Corrupt DOCX and PDF raise ValueError (not raw BadZipFile / PdfReadError)
+    bad_docx = tmp_path / "corrupt.docx"
+    bad_docx.write_bytes(b"not a zip")
+    with pytest.raises(ValueError, match="Invalid OOXML archive"):
+        parse_local_file(bad_docx)
+
+    bad_pdf = tmp_path / "corrupt.pdf"
+    bad_pdf.write_bytes(b"not a pdf")
+    with pytest.raises(ValueError, match="Failed to parse"):
+        parse_local_file(bad_pdf)
+
+    # 4. OOXML entry-count zip bomb rejected
+    bomb_xlsx = tmp_path / "many.xlsx"
+    with zipfile.ZipFile(bomb_xlsx, "w") as zf:
+        for idx in range(MAX_OOXML_ENTRIES + 2):
+            zf.writestr(f"xl/worksheets/sheet{idx}.xml", "<x/>")
+    with pytest.raises(ValueError, match="entries"):
+        parse_local_file(bomb_xlsx)
+
+    # 5. html_to_markdown strips data: URIs and keeps multi-<article> pages intact
+    sample_html = (
+        "<html><body>"
+        '<img src="data:image/png;base64,AAAA"/>'
+        "<article><h2>One</h2><p>First card.</p></article>"
+        "<article><h2>Two</h2><p>Second card.</p></article>"
+        "</body></html>"
+    )
+    _, md_out = html_to_markdown(sample_html, prefer_main=True)
+    assert "data:image" not in md_out
+    assert "First card." in md_out
+    assert "Second card." in md_out

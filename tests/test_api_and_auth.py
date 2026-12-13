@@ -1216,3 +1216,89 @@ def test_lint_api_rbac_and_config_env_overrides(tmp_path: Path, monkeypatch) -> 
 
     conflict_scope = client.get("/api/v1/lint?folder=eng&title=eng/service", headers=admin_hdr)
     assert conflict_scope.status_code == 422
+
+
+def test_security_health_gate_pbkdf2_token_revocation_and_control_chars(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verify unauthenticated health gate, 4-part/legacy PBKDF2, token-session revocation, ASGI upload limit, and control char blocks."""
+    import hashlib
+    import hmac
+
+    import pytest
+    from pydantic import ValidationError as PydanticValidationError
+
+    from makulore.db.repository import hash_password, verify_password
+    from makulore.models import SourceUrlCreate, TitleCreate
+    from makulore.server import app as app_mod
+
+    # 1. PBKDF2 4-part hash + legacy 3-part hash compatibility
+    new_hash = hash_password("s3cret")
+    assert new_hash.startswith("pbkdf2_sha256$310000$")
+    assert verify_password("s3cret", new_hash) is True
+    assert verify_password("wrong", new_hash) is False
+
+    legacy_salt = "0123456789abcdef0123456789abcdef"
+    legacy_dk = hashlib.pbkdf2_hmac("sha256", b"legacy-pw", legacy_salt.encode("utf-8"), 120_000)
+    legacy_hash = f"pbkdf2_sha256${legacy_salt}${legacy_dk.hex()}"
+    assert verify_password("legacy-pw", legacy_hash) is True
+    assert hmac.compare_digest(legacy_hash.split("$")[0], "pbkdf2_sha256")
+
+    # 2. Control characters / newlines rejected on single-line models
+    with pytest.raises(PydanticValidationError, match="control characters"):
+        SourceUrlCreate(canonical_url="https://example.com/a\n## H")
+    with pytest.raises(PydanticValidationError, match="control characters"):
+        TitleCreate(name="Bad\nTitle")
+
+    # 3. Unauthenticated /api/v1/health hides stats; token-login session revoked on token deletion
+    monkeypatch.setattr(app_mod, "MAX_UPLOAD_BODY_BYTES", 512)
+    cfg = ServerConfig(
+        data_dir=tmp_path / "data",
+        auth_mode="token",
+        allow_anon_read=False,
+        admin_user="admin",
+        admin_password="pw",
+        admin_token="mk_sec_admin",
+    )
+    app = create_app(cfg)
+    anon = TestClient(app)
+    h_anon = anon.get("/api/v1/health")
+    assert h_anon.status_code == 200
+    assert h_anon.json() == {"status": "ok"}
+
+    admin_hdr = {"Authorization": "Bearer mk_sec_admin"}
+    h_auth = anon.get("/api/v1/health", headers=admin_hdr)
+    assert h_auth.status_code == 200
+    assert "stats" in h_auth.json()
+
+    # Create author + API token, log in via Web POST /login with token, verify cookie works then dies on delete_token
+    u_author = anon.post(
+        "/api/v1/users",
+        headers=admin_hdr,
+        json={"username": "eve", "display_name": "Eve", "role": "author", "password": "epw"},
+    ).json()
+    tok_info = anon.post(
+        f"/api/v1/users/{u_author['id']}/tokens",
+        headers=admin_hdr,
+        json={"name": "web-tok"},
+    ).json()
+
+    browser = TestClient(app)
+    login_resp = browser.post(
+        "/login",
+        data={"token": tok_info["token"], "next": "/manage/titles"},
+        follow_redirects=False,
+    )
+    assert login_resp.status_code == 303
+    assert browser.get("/manage/titles").status_code == 200
+
+    # Oversized upload aborted with 413 at ASGI limit layer
+    big_upload = browser.post(
+        "/api/v1/sources/upload",
+        files={"file": ("big.txt", b"x" * 1024, "text/plain")},
+    )
+    assert big_upload.status_code == 413
+
+    del_tok = anon.delete(f"/api/v1/tokens/{tok_info['id']}", headers=admin_hdr)
+    assert del_tok.status_code == 200
+    assert browser.get("/manage/titles", follow_redirects=False).status_code == 303

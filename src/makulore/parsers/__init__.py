@@ -20,6 +20,7 @@ SUPPORTED_LOCAL_EXTENSIONS = {
     ".eml",
     ".msg",
 }
+MAX_LOCAL_FILE_BYTES = 100 * 1024 * 1024
 
 
 def compute_sha256(path: Path) -> str:
@@ -47,42 +48,52 @@ def parse_local_file(
             f"Unsupported file extension {ext!r}. Supported: {', '.join(sorted(SUPPORTED_LOCAL_EXTENSIONS))}"
         )
 
-    sha256 = compute_sha256(resolved)
     size_bytes = resolved.stat().st_size
+    if size_bytes > MAX_LOCAL_FILE_BYTES:
+        raise ValueError(
+            f"File {resolved.name} exceeds maximum allowed size of "
+            f"{MAX_LOCAL_FILE_BYTES // (1024 * 1024)} MiB"
+        )
+    sha256 = compute_sha256(resolved)
     mime_type = mimetypes.guess_type(resolved.name)[0] or "application/octet-stream"
     attachments = []
 
     canonical_url: str | None = None
-    if ext in {".txt", ".md", ".markdown", ".json"}:
-        from makulore.parsers.text import parse_text_file
+    try:
+        if ext in {".txt", ".md", ".markdown", ".json"}:
+            from makulore.parsers.text import parse_text_file
 
-        title, metadata, md_body = parse_text_file(resolved)
-    elif ext == ".pdf":
-        from makulore.parsers.pdf import parse_pdf_file
+            title, metadata, md_body = parse_text_file(resolved)
+        elif ext == ".pdf":
+            from makulore.parsers.pdf import parse_pdf_file
 
-        title, metadata, md_body = parse_pdf_file(resolved)
-        mime_type = "application/pdf"
-    elif ext == ".docx":
-        from makulore.parsers.office import parse_docx_file
+            title, metadata, md_body = parse_pdf_file(resolved)
+            mime_type = "application/pdf"
+        elif ext == ".docx":
+            from makulore.parsers.office import parse_docx_file
 
-        title, metadata, md_body = parse_docx_file(resolved)
-    elif ext == ".xlsx":
-        from makulore.parsers.office import parse_xlsx_file
+            title, metadata, md_body = parse_docx_file(resolved)
+        elif ext == ".xlsx":
+            from makulore.parsers.office import parse_xlsx_file
 
-        title, metadata, md_body = parse_xlsx_file(resolved)
-    elif ext == ".pptx":
-        from makulore.parsers.office import parse_pptx_file
+            title, metadata, md_body = parse_xlsx_file(resolved)
+        elif ext == ".pptx":
+            from makulore.parsers.office import parse_pptx_file
 
-        title, metadata, md_body = parse_pptx_file(resolved)
-    else:
-        from makulore.parsers.email_parser import parse_email_file
+            title, metadata, md_body = parse_pptx_file(resolved)
+        else:
+            from makulore.parsers.email_parser import parse_email_file
 
-        title, metadata, md_body, attachments = parse_email_file(
-            resolved,
-            staging_dir=staging_dir,
-            extract_attachments=extract_attachments,
-        )
-        canonical_url = str(metadata.get("canonical_email_id") or "") or None
+            title, metadata, md_body, attachments = parse_email_file(
+                resolved,
+                staging_dir=staging_dir,
+                extract_attachments=extract_attachments,
+            )
+            canonical_url = str(metadata.get("canonical_email_id") or "") or None
+    except (ValueError, FileNotFoundError, OSError, RuntimeError):
+        raise
+    except Exception as exc:
+        raise ValueError(f"Failed to parse {resolved.name}: {exc}") from exc
 
     return ParsedDocument(
         source_type="file",

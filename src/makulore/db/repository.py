@@ -191,22 +191,42 @@ def title_markdown_relpath(folder_path: str, slug: str) -> str:
     return f"{full_title_path(folder_path, slug)}.md"
 
 
-def hash_password(password: str) -> str:
+DEFAULT_PBKDF2_ITERATIONS = 310_000
+LEGACY_PBKDF2_ITERATIONS = 120_000
+
+
+def hash_password(password: str, *, iterations: int = DEFAULT_PBKDF2_ITERATIONS) -> str:
     if not password:
         return ""
     salt = secrets.token_hex(16)
-    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000)
-    return f"pbkdf2_sha256${salt}${dk.hex()}"
+    dk = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt.encode("utf-8"), iterations
+    )
+    return f"pbkdf2_sha256${iterations}${salt}${dk.hex()}"
 
 
 def verify_password(password: str, stored_hash: str) -> bool:
     if not stored_hash or not password:
         return False
-    parts = stored_hash.split("$", 2)
-    if len(parts) != 3 or parts[0] != "pbkdf2_sha256":
+    parts = stored_hash.split("$")
+    if parts[0] != "pbkdf2_sha256":
         return False
-    _, salt, expected_hex = parts
-    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000)
+    if len(parts) == 3:
+        _, salt, expected_hex = parts
+        iterations = LEGACY_PBKDF2_ITERATIONS
+    elif len(parts) == 4:
+        _, raw_iters, salt, expected_hex = parts
+        try:
+            iterations = int(raw_iters)
+        except ValueError:
+            return False
+        if iterations < 10_000:
+            return False
+    else:
+        return False
+    dk = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt.encode("utf-8"), iterations
+    )
     return hmac.compare_digest(dk.hex(), expected_hex)
 
 
@@ -785,7 +805,7 @@ class MakuloreRepository:
             ).fetchall()
             return {str(r["user_id"]): int(r["c"]) for r in rows}
 
-    def authenticate_token(self, raw_token: str) -> UserPublic | None:
+    def authenticate_token_with_id(self, raw_token: str) -> tuple[UserPublic, str] | None:
         if not raw_token:
             return None
         t_hash = hash_token(raw_token)
@@ -802,7 +822,7 @@ class MakuloreRepository:
             if row is None:
                 return None
             user = self._row_to_user(row)
-            token_id = row["token_id"]
+            token_id = str(row["token_id"])
             last_used = row["last_used_at"]
 
         should_touch = not last_used
@@ -818,7 +838,21 @@ class MakuloreRepository:
                     "UPDATE api_tokens SET last_used_at = ? WHERE id = ?",
                     (utc_now(), token_id),
                 )
-        return user
+        return user, token_id
+
+    def authenticate_token(self, raw_token: str) -> UserPublic | None:
+        res = self.authenticate_token_with_id(raw_token)
+        return res[0] if res is not None else None
+
+    def token_exists(self, token_id: str, user_id: str) -> bool:
+        if not token_id or not user_id:
+            return False
+        with self.db.readonly() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM api_tokens WHERE id = ? AND user_id = ?",
+                (token_id, user_id),
+            ).fetchone()
+            return row is not None
 
     def delete_token(self, token_id: str) -> bool:
         with self.db.connection() as conn:

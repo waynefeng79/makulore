@@ -11,10 +11,18 @@ NonBlankStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length
 BoundedItemStr = Annotated[str, StringConstraints(max_length=500)]
 
 
+def _reject_control_chars(value: str, field_name: str) -> str:
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError(f"{field_name} cannot contain control characters or newlines")
+    return value
+
+
 def _validate_non_blank_segments(segments: list[str]) -> list[str]:
     cleaned = [seg.strip() for seg in segments]
     if not cleaned or any(not seg for seg in cleaned):
         raise ValueError("Heading segment cannot be blank")
+    for seg in cleaned:
+        _reject_control_chars(seg, "Heading segment")
     return cleaned
 
 RecordStatus = Literal["active", "superseded", "archived"]
@@ -86,6 +94,11 @@ class TitleCreate(BaseModel):
     description: str = ""
     system_prompt: str = ""
 
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        return _reject_control_chars(value, "Title name")
+
 
 class TitleUpdate(BaseModel):
     folder_path: str | None = None
@@ -94,6 +107,11 @@ class TitleUpdate(BaseModel):
     description: str | None = None
     system_prompt: str | None = None
     status: TitleStatus | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str | None) -> str | None:
+        return None if value is None else _reject_control_chars(value, "Title name")
 
 
 class TitleCatalogItem(BaseModel):
@@ -275,9 +293,12 @@ class SourceUrlCreate(BaseModel):
     @classmethod
     def _validate_http_url(cls, value: str) -> str:
         cleaned = value.strip()
+        _reject_control_chars(cleaned, "canonical_url")
         parsed = urlparse(cleaned)
-        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
             raise ValueError("canonical_url must be a valid http:// or https:// URL")
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError("canonical_url cannot contain embedded credentials")
         return cleaned
 
 
@@ -289,6 +310,11 @@ class SourceCheckResponse(BaseModel):
 class SourceUpdate(BaseModel):
     title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
 
+    @field_validator("title")
+    @classmethod
+    def _validate_title(cls, value: str) -> str:
+        return _reject_control_chars(value, "Source title")
+
 
 class RecordUpdate(BaseModel):
     content_md: NonBlankStr | None = None
@@ -299,6 +325,11 @@ class RecordUpdate(BaseModel):
     status: RecordStatus | None = None
     superseded_by_uuid: str | None = None
     linked_title_ids: list[BoundedItemStr] | None = Field(default=None, max_length=50)
+
+    @field_validator("locator")
+    @classmethod
+    def _validate_locator(cls, value: str | None) -> str | None:
+        return None if value is None else _reject_control_chars(value, "locator")
 
     @field_validator("heading_path")
     @classmethod
@@ -321,6 +352,11 @@ class IngestionPlanEntry(BaseModel):
     supersedes_uuid: str | None = None
     source_ref: str = "primary"
     linked_title_refs: list[BoundedItemStr] = Field(default_factory=list, max_length=50)
+
+    @field_validator("locator")
+    @classmethod
+    def _validate_entry_locator(cls, value: str) -> str:
+        return _reject_control_chars(value, "locator")
 
     @field_validator("heading_path")
     @classmethod
@@ -367,6 +403,11 @@ class CommitEntryPayload(BaseModel):
     supersedes_uuid: str | None = None
     source_uuid: str
     linked_title_refs: list[BoundedItemStr] = Field(default_factory=list, max_length=50)
+
+    @field_validator("locator")
+    @classmethod
+    def _validate_commit_locator(cls, value: str) -> str:
+        return _reject_control_chars(value, "locator")
 
     @field_validator("heading_path")
     @classmethod

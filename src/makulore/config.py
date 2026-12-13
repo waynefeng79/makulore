@@ -76,27 +76,39 @@ class ServerConfig(BaseModel):
                 self.secret_key = stored
                 return stored
         generated = secrets.token_urlsafe(32)
-        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+        tmp_path: str | None = None
         try:
-            fd = os.open(str(key_file), flags, 0o600)
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(self.data_dir),
+                prefix=".secret_tmp_",
+                delete=False,
+            ) as tmp:
+                tmp_path = tmp.name
+                tmp.write(generated)
             try:
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    handle.write(generated)
-            except Exception:
-                key_file.unlink(missing_ok=True)
-                raise
-            self.secret_key = generated
-            return generated
-        except FileExistsError:
-            for _ in range(2):
-                stored = key_file.read_text(encoding="utf-8").strip()
-                if stored:
-                    self.secret_key = stored
-                    return stored
-                time.sleep(0.05)
-            key_file.write_text(generated, encoding="utf-8")
-            self.secret_key = generated
-            return generated
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            try:
+                os.link(tmp_path, str(key_file))
+                self.secret_key = generated
+                return generated
+            except FileExistsError:
+                for _ in range(10):
+                    stored = key_file.read_text(encoding="utf-8").strip()
+                    if stored:
+                        self.secret_key = stored
+                        return stored
+                    time.sleep(0.02)
+                raise RuntimeError(f"Secret key file {key_file} exists but is empty") from None
+        finally:
+            if tmp_path is not None and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     @classmethod
     def from_env(cls, **overrides: object) -> ServerConfig:

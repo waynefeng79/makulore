@@ -38,8 +38,10 @@ class AuthService:
     def __init__(self, config: ServerConfig, repo: MakuloreRepository) -> None:
         self.config = config
         self.repo = repo
-        self.serializer = URLSafeTimedSerializer(
-            config.resolved_secret_key(), salt="makulore-session-v1"
+        secret_key = config.resolved_secret_key()
+        self.serializer = URLSafeTimedSerializer(secret_key, salt="makulore-session-v1")
+        self.flash_serializer = URLSafeTimedSerializer(
+            secret_key, salt="makulore-flash-token-v1"
         )
         self.bootstrap_info: dict[str, str] = {}
 
@@ -74,13 +76,22 @@ class AuthService:
             tok.token,
         )
 
-    def sign_session(self, user_id: str, password_fingerprint: str | None = None) -> str:
+    def sign_session(
+        self,
+        user_id: str,
+        password_fingerprint: str | None = None,
+        *,
+        token_id: str | None = None,
+    ) -> str:
         pfp = (
             self.repo.get_user_password_fingerprint(user_id)
             if password_fingerprint is None
             else password_fingerprint
         )
-        return self.serializer.dumps({"uid": user_id, "pfp": pfp})
+        payload: dict[str, str] = {"uid": user_id, "pfp": pfp}
+        if token_id:
+            payload["tid"] = token_id
+        return self.serializer.dumps(payload)
 
     def verify_session(self, cookie_value: str) -> UserPublic | None:
         if not cookie_value:
@@ -97,12 +108,15 @@ class AuthService:
             token_pfp = str(data.get("pfp") or "")
             if not token_pfp or not hmac.compare_digest(token_pfp, expected_pfp):
                 return None
+            tok_id = str(data.get("tid") or "")
+            if tok_id and not self.repo.token_exists(tok_id, str(uid)):
+                return None
             return user
         except (BadSignature, SignatureExpired, LookupError):
             return None
 
     def sign_flash_token(self, raw_token: str, *, user_id: str, token_id: str) -> str:
-        return self.serializer.dumps({"ft": raw_token, "uid": user_id, "tid": token_id})
+        return self.flash_serializer.dumps({"ft": raw_token, "uid": user_id, "tid": token_id})
 
     def verify_flash_token(
         self,
@@ -115,7 +129,7 @@ class AuthService:
         if not cookie_value:
             return None, False
         try:
-            data = self.serializer.loads(cookie_value, max_age=_FLASH_TOKEN_MAX_AGE)
+            data = self.flash_serializer.loads(cookie_value, max_age=_FLASH_TOKEN_MAX_AGE)
         except (BadSignature, SignatureExpired):
             return None, True
         if not isinstance(data, dict):

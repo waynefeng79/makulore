@@ -15,10 +15,9 @@ from bs4 import UnicodeDammit
 from makulore.models import ParsedAttachment
 from makulore.parsers._utils import html_to_markdown, sanitize_filename
 
-
-def _html_to_markdown(html: str) -> str:
-    _, md_body = html_to_markdown(html, strip_tags=("script", "style"))
-    return md_body
+MAX_MIME_DEPTH = 20
+MAX_EMAIL_ATTACHMENTS = 50
+MAX_EMAIL_ATTACHMENTS_BYTES = 100 * 1024 * 1024
 
 
 def _safe_att_filename(name: str, index: int) -> str:
@@ -189,9 +188,12 @@ def _parse_eml(
     html_parts: list[str] = []
     attachments: list[ParsedAttachment] = []
     att_idx = 0
+    att_total_bytes = 0
 
-    def _walk_part(part: Any) -> None:
-        nonlocal att_idx
+    def _walk_part(part: Any, *, depth: int = 0) -> None:
+        nonlocal att_idx, att_total_bytes
+        if depth > MAX_MIME_DEPTH:
+            return
         ctype = (part.get_content_type() or "").lower()
         disp = (_safe_header(part, "Content-Disposition").split(";", 1)[0]).lower()
         try:
@@ -209,6 +211,16 @@ def _parse_eml(
                 else:
                     raw_bytes = part.as_bytes()
                 if raw_bytes:
+                    if att_idx >= MAX_EMAIL_ATTACHMENTS:
+                        raise ValueError(
+                            f"Email exceeds maximum attachment count ({MAX_EMAIL_ATTACHMENTS})"
+                        )
+                    att_total_bytes += len(raw_bytes)
+                    if att_total_bytes > MAX_EMAIL_ATTACHMENTS_BYTES:
+                        raise ValueError(
+                            f"Email attachments exceed maximum total size of "
+                            f"{MAX_EMAIL_ATTACHMENTS_BYTES // (1024 * 1024)} MiB"
+                        )
                     att_idx += 1
                     attachments.append(
                         _save_and_parse_attachment(
@@ -222,13 +234,23 @@ def _parse_eml(
 
         if part.is_multipart():
             for child in part.get_payload() or []:
-                _walk_part(child)
+                _walk_part(child, depth=depth + 1)
             return
 
         if disp == "attachment" or filename:
             if extract_attachments and att_dir is not None:
                 payload = part.get_payload(decode=True) or b""
                 if payload:
+                    if att_idx >= MAX_EMAIL_ATTACHMENTS:
+                        raise ValueError(
+                            f"Email exceeds maximum attachment count ({MAX_EMAIL_ATTACHMENTS})"
+                        )
+                    att_total_bytes += len(payload)
+                    if att_total_bytes > MAX_EMAIL_ATTACHMENTS_BYTES:
+                        raise ValueError(
+                            f"Email attachments exceed maximum total size of "
+                            f"{MAX_EMAIL_ATTACHMENTS_BYTES // (1024 * 1024)} MiB"
+                        )
                     att_idx += 1
                     attachments.append(
                         _save_and_parse_attachment(
@@ -252,7 +274,7 @@ def _parse_eml(
 
     if msg.is_multipart():
         for top_child in msg.get_payload() or []:
-            _walk_part(top_child)
+            _walk_part(top_child, depth=1)
     else:
         ctype = (msg.get_content_type() or "").lower()
         if ctype in {"text/plain", "text/html"} or ctype.startswith("text/"):
@@ -265,7 +287,7 @@ def _parse_eml(
 
     body = "\n\n".join(p for p in plain_parts if p)
     if not body and html_parts:
-        body = _html_to_markdown("\n".join(html_parts))
+        _, body = html_to_markdown("\n".join(html_parts))
 
     return _build_email_result(
         path=path,
@@ -306,7 +328,8 @@ def _extract_msg_body(msg_obj: Any) -> str:
                 decoded_html = bytes(html_body).decode("utf-8", errors="replace")
         html_body = decoded_html
     if isinstance(html_body, str) and html_body.strip():
-        return _html_to_markdown(html_body)
+        _, md_body = html_to_markdown(html_body)
+        return md_body
     return ""
 
 
@@ -329,6 +352,7 @@ def _parse_msg(
         attachments: list[ParsedAttachment] = []
         if extract_attachments and att_dir is not None:
             saved_idx = 0
+            att_total_bytes = 0
             for att in getattr(msg, "attachments", []) or []:
                 data = getattr(att, "data", None)
                 att_name = (
@@ -359,6 +383,16 @@ def _parse_msg(
                     orig_att_name = f"{base_stem}.md"
                 else:
                     continue
+                if saved_idx >= MAX_EMAIL_ATTACHMENTS:
+                    raise ValueError(
+                        f"Email exceeds maximum attachment count ({MAX_EMAIL_ATTACHMENTS})"
+                    )
+                att_total_bytes += len(raw_bytes)
+                if att_total_bytes > MAX_EMAIL_ATTACHMENTS_BYTES:
+                    raise ValueError(
+                        f"Email attachments exceed maximum total size of "
+                        f"{MAX_EMAIL_ATTACHMENTS_BYTES // (1024 * 1024)} MiB"
+                    )
                 saved_idx += 1
                 attachments.append(
                     _save_and_parse_attachment(

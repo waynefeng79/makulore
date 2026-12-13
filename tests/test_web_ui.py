@@ -2047,3 +2047,20 @@ def test_web_ui_manage_lint_rbac_filters_and_links(tmp_path: Path) -> None:
     )
     assert del_t.status_code == 303
     assert del_t.headers["location"] == "/manage/titles"
+
+    # Security headers & Cache-Control: no-store on sensitive token pages
+    assert lint_page.headers.get("x-frame-options") == "SAMEORIGIN"
+    assert lint_page.headers.get("x-content-type-options") == "nosniff"
+    assert lint_page.headers.get("referrer-policy") == "same-origin"
+    assert "frame-ancestors 'self'" in (lint_page.headers.get("content-security-policy") or "")
+
+    acct_resp = author_client.get("/account")
+    assert acct_resp.status_code == 200
+    assert acct_resp.headers.get("cache-control") == "no-store"
+
+    alice = next(
+        u for u in admin_client.get("/api/v1/users", headers=hdr).json() if u["username"] == "alice"
+    )
+    edit_user_resp = admin_client.get(f"/manage/users/{alice['id']}/edit")
+    assert edit_user_resp.status_code == 200
+    assert edit_user_resp.headers.get("cache-control") == "no-store"

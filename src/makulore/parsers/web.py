@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
+import json
 import re
+import socket
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 
@@ -38,10 +41,21 @@ def detect_provider(url: str, explicit_provider: str | None = None) -> str:
 
 def _validate_http_url(url: str) -> str:
     cleaned = url.strip()
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError(f"Unsupported or invalid URL (control characters not allowed): {url!r}")
     parsed = urlparse(cleaned)
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
         raise ValueError(f"Unsupported or invalid URL (expected http:// or https://): {url!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"Credentials embedded in URL are not allowed: {url!r}")
     return cleaned
+
+
+def _normalized_origin_tuple(parsed_url: Any) -> tuple[str, str, int]:
+    scheme = parsed_url.scheme.lower()
+    host = (parsed_url.hostname or "").lower()
+    port = parsed_url.port or (443 if scheme == "https" else 80)
+    return (scheme, host, port)
 
 
 def _origin_matches(configured_url: str, target_url: str) -> bool:
@@ -49,10 +63,113 @@ def _origin_matches(configured_url: str, target_url: str) -> bool:
         return False
     cfg = urlparse(configured_url.strip())
     tgt = urlparse(target_url.strip())
-    return (
-        cfg.scheme.lower() == tgt.scheme.lower()
-        and cfg.netloc.lower() == tgt.netloc.lower()
+    if not cfg.hostname or not tgt.hostname:
+        return False
+    return _normalized_origin_tuple(cfg) == _normalized_origin_tuple(tgt)
+
+
+def _is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return bool(
+        ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_unspecified
+        or ip_obj.is_multicast
     )
+
+
+def _check_safe_target_host(url: str) -> None:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or host in {"localhost", "metadata.google.internal"} or host.endswith(".localhost"):
+        raise ValueError(f"Blocked unsafe target host in URL: {url!r}")
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError:
+            return
+        for info in infos:
+            addr = info[4][0]
+            try:
+                resolved_ip = ipaddress.ip_address(str(addr).split("%", 1)[0])
+            except ValueError:
+                continue
+            if _is_blocked_ip(resolved_ip):
+                raise ValueError(
+                    f"Blocked unsafe resolved IP ({resolved_ip}) for URL: {url!r}"
+                ) from None
+    else:
+        if _is_blocked_ip(ip_obj):
+            raise ValueError(f"Blocked unsafe IP target ({ip_obj}) in URL: {url!r}")
+
+
+_MAX_REDIRECTS = 5
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+def _fetch_bytes_safe(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    max_bytes: int,
+    timeout: float = 20.0,
+    text_only: bool = False,
+    allow_404: bool = False,
+) -> tuple[bytes, int, str, str, str]:
+    current_url = _validate_http_url(url)
+    _check_safe_target_host(current_url)
+    req_headers = dict(headers or {})
+
+    for _hop in range(_MAX_REDIRECTS + 1):
+        with httpx.stream(
+            "GET",
+            current_url,
+            headers=req_headers,
+            timeout=timeout,
+            follow_redirects=False,
+        ) as resp:
+            if resp.status_code in _REDIRECT_STATUSES and resp.headers.get("location"):
+                next_raw = urljoin(current_url, resp.headers["location"])
+                next_url = _validate_http_url(next_raw)
+                _check_safe_target_host(next_url)
+                if not _origin_matches(current_url, next_url):
+                    req_headers.pop("Authorization", None)
+                current_url = next_url
+                continue
+
+            if allow_404 and resp.status_code == 404:
+                return b"", 404, "", "utf-8", str(resp.url)
+            resp.raise_for_status()
+
+            ctype = (resp.headers.get("content-type") or "").lower()
+            if text_only and not _is_supported_text_ctype(ctype):
+                raise ValueError(f"Unsupported non-text content-type {ctype!r} from {current_url}")
+            raw_len = (resp.headers.get("content-length") or "").strip()
+            if raw_len:
+                try:
+                    if int(raw_len) > max_bytes:
+                        raise ValueError(
+                            f"Fetched response from {current_url} exceeds maximum allowed size of {max_bytes // (1024 * 1024)} MiB"
+                        )
+                except ValueError as len_exc:
+                    if "exceeds maximum allowed size" in str(len_exc):
+                        raise
+            chunks: list[bytes] = []
+            total_bytes = 0
+            for chunk in resp.iter_bytes(65536):
+                total_bytes += len(chunk)
+                if total_bytes > max_bytes:
+                    raise ValueError(
+                        f"Fetched response from {current_url} exceeds maximum allowed size of {max_bytes // (1024 * 1024)} MiB"
+                    )
+                chunks.append(chunk)
+            encoding = resp.encoding or "utf-8"
+            final_url = str(resp.url)
+            return b"".join(chunks), resp.status_code, ctype, encoding, final_url
+
+    raise RuntimeError(f"Too many redirects while fetching {url}")
 
 
 def _basic_auth_header(email: str, token: str) -> dict[str, str]:
@@ -87,15 +204,19 @@ def _fetch_first_json(
     for idx, endpoint in enumerate(urls):
         is_last = idx == len(urls) - 1
         try:
-            resp = httpx.get(endpoint, headers=headers, timeout=20.0, follow_redirects=True)
-            if resp.status_code == 404 and not is_last:
+            raw_bytes, status_code, _, encoding, _ = _fetch_bytes_safe(
+                endpoint,
+                headers=headers,
+                max_bytes=MAX_WEB_BYTES,
+                allow_404=not is_last,
+            )
+            if status_code == 404 and not is_last:
                 continue
-            resp.raise_for_status()
-            payload = resp.json()
+            payload = json.loads(raw_bytes.decode(encoding or "utf-8", errors="replace"))
             if not isinstance(payload, dict):
                 raise ValueError(f"Expected JSON object response from {endpoint}")
             return payload
-        except (httpx.HTTPError, ValueError) as exc:
+        except (httpx.HTTPError, ValueError, RuntimeError) as exc:
             last_err = str(exc)
     raise RuntimeError(f"Failed to fetch {label}: {last_err}")
 
@@ -340,38 +461,15 @@ def _is_supported_text_ctype(ctype: str) -> bool:
 
 def fetch_generic_url(url: str) -> ParsedDocument:
     url = _validate_http_url(url)
-    chunks: list[bytes] = []
-    total_bytes = 0
     try:
-        with httpx.stream("GET", url, timeout=20.0, follow_redirects=True) as resp:
-            resp.raise_for_status()
-            ctype = (resp.headers.get("content-type") or "").lower()
-            if not _is_supported_text_ctype(ctype):
-                raise ValueError(f"Unsupported non-text content-type {ctype!r} from {url}")
-            raw_len = (resp.headers.get("content-length") or "").strip()
-            if raw_len:
-                try:
-                    if int(raw_len) > MAX_WEB_BYTES:
-                        raise ValueError(
-                            f"Fetched response from {url} exceeds maximum allowed size of {MAX_WEB_BYTES // (1024 * 1024)} MiB"
-                        )
-                except ValueError as len_exc:
-                    if "exceeds maximum allowed size" in str(len_exc):
-                        raise
-            for chunk in resp.iter_bytes(65536):
-                total_bytes += len(chunk)
-                if total_bytes > MAX_WEB_BYTES:
-                    raise ValueError(
-                        f"Fetched response from {url} exceeds maximum allowed size of {MAX_WEB_BYTES // (1024 * 1024)} MiB"
-                    )
-                chunks.append(chunk)
-            encoding = resp.encoding or "utf-8"
-            final_url = str(resp.url)
-            status_code = resp.status_code
+        raw_bytes, status_code, ctype, encoding, final_url = _fetch_bytes_safe(
+            url,
+            max_bytes=MAX_WEB_BYTES,
+            text_only=True,
+        )
     except httpx.HTTPError as exc:
         raise RuntimeError(f"Failed to fetch URL {url}: {exc}") from exc
 
-    raw_bytes = b"".join(chunks)
     try:
         raw_text = raw_bytes.decode(encoding, errors="replace")
     except LookupError:
@@ -380,7 +478,17 @@ def fetch_generic_url(url: str) -> ParsedDocument:
     if "html" in ctype or "<html" in raw_text[:500].lower():
         parsed_title, md_body = html_to_markdown(
             raw_text,
-            strip_tags=("script", "style", "nav", "footer", "noscript", "aside"),
+            strip_tags=(
+                "script",
+                "style",
+                "nav",
+                "footer",
+                "noscript",
+                "aside",
+                "svg",
+                "iframe",
+                "template",
+            ),
             prefer_main=True,
         )
         page_title = parsed_title or url
@@ -427,7 +535,18 @@ def parse_stdin_url(url: str, content: str, title: str = "") -> ParsedDocument:
     ):
         parsed_title, md_body = html_to_markdown(
             stripped,
-            strip_tags=("script", "style", "nav", "footer", "noscript"),
+            strip_tags=(
+                "script",
+                "style",
+                "nav",
+                "footer",
+                "noscript",
+                "aside",
+                "svg",
+                "iframe",
+                "template",
+            ),
+            prefer_main=True,
         )
         if not inferred_title:
             inferred_title = parsed_title

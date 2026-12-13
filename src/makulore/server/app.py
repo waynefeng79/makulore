@@ -10,8 +10,8 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from starlette.datastructures import Headers
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.datastructures import Headers, MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from makulore.config import ServerConfig
 from makulore.db.database import Database
@@ -29,6 +29,96 @@ from makulore.server.routes_web import router as web_router
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 _UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+MAX_UPLOAD_BODY_BYTES = 120 * 1024 * 1024
+
+
+class _BodyTooLargeError(BaseException):
+    """Control-flow signal raised by _RequestBodyLimitMiddleware before multipart buffering."""
+
+
+class _RequestBodyLimitMiddleware:
+    """Reject oversized upload requests before FastAPI/Starlette parses the multipart body."""
+
+    def __init__(self, app: ASGIApp, *, max_upload_bytes: int | None = None) -> None:
+        self.app = app
+        self.max_upload_bytes = max_upload_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if (
+            scope["type"] != "http"
+            or scope.get("method") != "POST"
+            or scope.get("path") != "/api/v1/sources/upload"
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        limit_bytes = (
+            self.max_upload_bytes if self.max_upload_bytes is not None else MAX_UPLOAD_BODY_BYTES
+        )
+        headers = Headers(scope=scope)
+        raw_len = (headers.get("content-length") or "").strip()
+        if raw_len:
+            try:
+                if int(raw_len) > limit_bytes:
+                    resp = JSONResponse(
+                        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                        content={"detail": "Upload request body exceeds maximum allowed size"},
+                    )
+                    await resp(scope, receive, send)
+                    return
+            except ValueError:
+                pass
+
+        response_started = False
+        seen = 0
+
+        async def limited_receive() -> Message:
+            nonlocal seen
+            msg = await receive()
+            if msg["type"] == "http.request":
+                seen += len(msg.get("body") or b"")
+                if seen > limit_bytes:
+                    raise _BodyTooLargeError()
+            return msg
+
+        async def tracked_send(message: Message) -> None:
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, tracked_send)
+        except _BodyTooLargeError:
+            if not response_started:
+                resp = JSONResponse(
+                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                    content={"detail": "Upload request body exceeds maximum allowed size"},
+                )
+                await resp(scope, receive, send)
+
+
+class _SecurityHeadersMiddleware:
+    """Attach baseline clickjacking, MIME-sniffing, and referrer headers to HTTP responses."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers.setdefault("x-frame-options", "SAMEORIGIN")
+                headers.setdefault("x-content-type-options", "nosniff")
+                headers.setdefault("referrer-policy", "same-origin")
+                headers.setdefault("content-security-policy", "frame-ancestors 'self'")
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
 
 
 def _normalize_origin(scheme: str, netloc: str) -> str:
@@ -103,7 +193,28 @@ class _CsrfOriginGuardMiddleware:
                         reject_detail = "Cross-origin referer rejected"
                 elif sec_fetch_site != "same-origin":
                     ua = (headers.get("user-agent") or "").lower()
-                    if "mozilla/" in ua or "sec-ch-ua" in headers:
+                    has_cookie = "cookie" in headers
+                    looks_browser = (
+                        "mozilla/" in ua
+                        or "sec-ch-ua" in headers
+                        or (
+                            has_cookie
+                            and any(
+                                tok in ua
+                                for tok in (
+                                    "webkit",
+                                    "gecko",
+                                    "chrome",
+                                    "safari",
+                                    "firefox",
+                                    "edge",
+                                    "trident",
+                                    "electron",
+                                )
+                            )
+                        )
+                    )
+                    if looks_browser or (has_cookie and not ua):
                         reject_detail = "Missing origin verification headers"
 
                 if reject_detail is not None:
@@ -143,6 +254,8 @@ def create_app(config: ServerConfig | None = None) -> FastAPI:
 
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
     app.add_middleware(_CsrfOriginGuardMiddleware, trust_proxy_headers=cfg.trust_proxy_headers)
+    app.add_middleware(_SecurityHeadersMiddleware)
+    app.add_middleware(_RequestBodyLimitMiddleware)
 
     @app.exception_handler(NotFoundError)
     def _not_found_handler(_request: Request, exc: NotFoundError) -> JSONResponse:
