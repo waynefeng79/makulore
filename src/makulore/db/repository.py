@@ -27,6 +27,7 @@ from makulore.models import (
     AskTraceDetail,
     AskTraceSummary,
     AskTraceUpdate,
+    BacklinkItem,
     CommitRequest,
     CommitResponse,
     CurationEntityType,
@@ -42,6 +43,7 @@ from makulore.models import (
     HeadingContextRequest,
     HeadingNode,
     IngestionPlan,
+    LinkedTitleItem,
     RecordSummary,
     RecordUpdate,
     RecordWithTitle,
@@ -1015,12 +1017,23 @@ class MakuloreRepository:
             )
         return self.get_title_by_ref(tid)
 
-    def get_title_by_ref(self, ref: str, include_inactive: bool = False) -> TitleDetail:
+    def get_title_by_ref(
+        self,
+        ref: str,
+        include_inactive: bool = False,
+        *,
+        include_backlinks: bool = True,
+    ) -> TitleDetail:
         with self.db.readonly() as conn:
             row = self._resolve_title_row(conn, ref)
             if row is None:
                 raise NotFoundError(f"Title {ref!r} not found")
-            return self._build_title_detail(conn, row, include_inactive=include_inactive)
+            return self._build_title_detail(
+                conn,
+                row,
+                include_inactive=include_inactive,
+                include_backlinks=include_backlinks,
+            )
 
     def list_active_title_details(self) -> list[TitleDetail]:
         """Load full active TitleDetails for all active Titles in a single readonly snapshot."""
@@ -1028,7 +1041,12 @@ class MakuloreRepository:
             rows = conn.execute(
                 "SELECT * FROM titles WHERE status = 'active' ORDER BY folder_path ASC, slug ASC"
             ).fetchall()
-            return [self._build_title_detail(conn, row, include_inactive=False) for row in rows]
+            return [
+                self._build_title_detail(
+                    conn, row, include_inactive=False, include_backlinks=False
+                )
+                for row in rows
+            ]
 
     def get_navigation_data(self) -> tuple[list[TitleCatalogItem], list[FolderDetail]]:
         """Fetch active Title catalog and Folder list in one readonly transaction."""
@@ -1058,7 +1076,10 @@ class MakuloreRepository:
 
     @staticmethod
     def _row_to_record_summary(
-        rr: sqlite3.Row, heading_path: list[str]
+        rr: sqlite3.Row,
+        heading_path: list[str],
+        *,
+        linked_titles: list[LinkedTitleItem] | None = None,
     ) -> RecordSummary:
         return RecordSummary(
             uuid=rr["uuid"],
@@ -1074,16 +1095,111 @@ class MakuloreRepository:
             locator=rr["locator"],
             status=rr["status"],
             superseded_by_uuid=rr["superseded_by_uuid"],
+            linked_titles=list(linked_titles) if linked_titles else [],
             ingested_by=rr["ingested_by"],
             created_at=rr["created_at"],
             updated_at=rr["updated_at"],
         )
+
+    def _load_record_links_map(
+        self,
+        conn: sqlite3.Connection,
+        record_uuids: Sequence[str],
+        *,
+        include_archived: bool = False,
+    ) -> dict[str, list[LinkedTitleItem]]:
+        if not record_uuids:
+            return {}
+        status_sql = "" if include_archived else "AND t.status = 'active'"
+        rows = _fetch_in_chunks(
+            conn,
+            f"""
+            SELECT rl.record_uuid, t.id, t.folder_path, t.slug, t.name, t.status
+            FROM record_links rl
+            JOIN titles t ON t.id = rl.target_title_id
+            WHERE rl.record_uuid IN ({{placeholders}}) {status_sql}
+            ORDER BY t.folder_path ASC, t.slug ASC
+            """,
+            sorted(set(record_uuids)),
+        )
+        by_rec: dict[str, list[LinkedTitleItem]] = {}
+        for r in rows:
+            by_rec.setdefault(str(r["record_uuid"]), []).append(
+                LinkedTitleItem(
+                    id=str(r["id"]),
+                    full_path=full_title_path(r["folder_path"], r["slug"]),
+                    name=str(r["name"]),
+                    status=r["status"],
+                )
+            )
+        return by_rec
+
+    def _load_title_backlinks(
+        self, conn: sqlite3.Connection, target_title_id: str
+    ) -> list[BacklinkItem]:
+        rows = conn.execute(
+            """
+            SELECT r.uuid, r.title_id, r.heading_id, r.content_md,
+                   t.folder_path, t.slug, t.name AS title_name
+            FROM record_links rl
+            JOIN records r ON r.uuid = rl.record_uuid
+            JOIN titles t ON t.id = r.title_id
+            WHERE rl.target_title_id = ?
+              AND r.status = 'active'
+              AND t.status = 'active'
+            ORDER BY t.folder_path ASC, t.slug ASC, r.created_at ASC
+            """,
+            (target_title_id,),
+        ).fetchall()
+        if not rows:
+            return []
+        hpath_map = self._batch_heading_paths_for_rows(conn, rows)
+        return [
+            BacklinkItem(
+                record_uuid=str(r["uuid"]),
+                source_title_id=str(r["title_id"]),
+                source_title_full_path=full_title_path(r["folder_path"], r["slug"]),
+                source_title_name=str(r["title_name"]),
+                heading_path=list(hpath_map.get(str(r["heading_id"]), [])),
+                snippet=_preview_snippet(str(r["content_md"]), max_len=140),
+            )
+            for r in rows
+        ]
+
+    def list_referencing_title_ids(self, target_title_refs: Sequence[str]) -> set[str]:
+        """Return active Title IDs that have active records linking to any of target_title_refs."""
+        if not target_title_refs:
+            return set()
+        with self.db.readonly() as conn:
+            target_ids: list[str] = []
+            for ref in target_title_refs:
+                row = self._resolve_title_row(conn, ref)
+                if row is not None:
+                    target_ids.append(str(row["id"]))
+            if not target_ids:
+                return set()
+            rows = _fetch_in_chunks(
+                conn,
+                """
+                SELECT DISTINCT r.title_id
+                FROM record_links rl
+                JOIN records r ON r.uuid = rl.record_uuid
+                JOIN titles t ON t.id = r.title_id
+                WHERE rl.target_title_id IN ({placeholders})
+                  AND r.status = 'active'
+                  AND t.status = 'active'
+                """,
+                sorted(set(target_ids)),
+            )
+            return {str(r["title_id"]) for r in rows}
 
     def _build_title_detail(
         self,
         conn: sqlite3.Connection,
         row: sqlite3.Row,
         include_inactive: bool = False,
+        *,
+        include_backlinks: bool = True,
     ) -> TitleDetail:
         title_id = row["id"]
         h_rows = conn.execute(
@@ -1112,10 +1228,17 @@ class MakuloreRepository:
             for h in h_rows
         }
         hpath_cache = _resolve_heading_paths(heading_map)
+        links_map = self._load_record_links_map(
+            conn, [str(rr["uuid"]) for rr in r_rows], include_archived=include_inactive
+        )
 
         for rr in r_rows:
             hid = str(rr["heading_id"])
-            rec = self._row_to_record_summary(rr, list(hpath_cache.get(hid, [])))
+            rec = self._row_to_record_summary(
+                rr,
+                list(hpath_cache.get(hid, [])),
+                linked_titles=links_map.get(str(rr["uuid"]), []),
+            )
             records_by_heading.setdefault(hid, []).append(rec)
 
         children_map: dict[str | None, list[sqlite3.Row]] = {}
@@ -1165,6 +1288,9 @@ class MakuloreRepository:
             created_at=row["created_at"],
             updated_at=row["updated_at"],
             headings=build_nodes(None, 2, []),
+            backlinks=(
+                self._load_title_backlinks(conn, title_id) if include_backlinks else []
+            ),
             markdown_relpath=title_markdown_relpath(folder_path, slug),
         )
 
@@ -2454,8 +2580,15 @@ class MakuloreRepository:
                 (source_uuid,),
             ).fetchall()
             hpath_map = self._batch_heading_paths_for_rows(conn, rec_rows)
+            links_map = self._load_record_links_map(
+                conn,
+                [str(rr["uuid"]) for rr in rec_rows],
+                include_archived=include_inactive,
+            )
             records = [
-                self._row_to_record_with_title(conn, rr, heading_path_map=hpath_map)
+                self._row_to_record_with_title(
+                    conn, rr, heading_path_map=hpath_map, linked_titles_map=links_map
+                )
                 for rr in rec_rows
             ]
 
@@ -2621,15 +2754,24 @@ class MakuloreRepository:
         row: sqlite3.Row,
         *,
         heading_path_map: dict[str, list[str]] | None = None,
+        linked_titles_map: dict[str, list[LinkedTitleItem]] | None = None,
+        include_archived_links: bool = False,
     ) -> RecordWithTitle:
         hid = str(row["heading_id"])
+        rec_uuid = str(row["uuid"])
         hpath = (
             heading_path_map[hid]
             if heading_path_map is not None and hid in heading_path_map
             else self._compute_heading_path(conn, hid)
         )
+        if linked_titles_map is not None:
+            links = list(linked_titles_map.get(rec_uuid, []))
+        else:
+            links = self._load_record_links_map(
+                conn, [rec_uuid], include_archived=include_archived_links
+            ).get(rec_uuid, [])
         return RecordWithTitle(
-            uuid=row["uuid"],
+            uuid=rec_uuid,
             title_id=row["title_id"],
             heading_id=hid,
             heading_path=hpath,
@@ -2642,6 +2784,7 @@ class MakuloreRepository:
             locator=row["locator"],
             status=row["status"],
             superseded_by_uuid=row["superseded_by_uuid"],
+            linked_titles=links,
             ingested_by=row["ingested_by"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
@@ -2855,6 +2998,34 @@ class MakuloreRepository:
                     msg = f"Unknown source_ref {entry.source_ref!r}"
                     entry_error = f"{entry_error}; {msg}" if entry_error else msg
 
+                resolved_linked_paths: list[str] = []
+                seen_linked_paths: set[str] = set()
+                for lref in entry.linked_title_refs:
+                    l_row, l_prop, l_err = self._resolve_plan_title(
+                        conn,
+                        lref,
+                        proposed_by_path=proposed_by_path,
+                        proposed_by_slug=proposed_by_slug,
+                        invalid_proposed_paths=invalid_proposed_paths,
+                        invalid_proposed_slugs=invalid_proposed_slugs,
+                    )
+                    if l_err is not None:
+                        msg = f"Linked title {lref!r}: {l_err}"
+                        entry_error = f"{entry_error}; {msg}" if entry_error else msg
+                        continue
+                    if l_prop is not None:
+                        l_path = l_prop.full_path
+                    else:
+                        assert l_row is not None
+                        l_path = full_title_path(l_row["folder_path"], l_row["slug"])
+                    if res_title_path and l_path == res_title_path:
+                        msg = f"Cannot link a record to its own Title ({l_path!r})"
+                        entry_error = f"{entry_error}; {msg}" if entry_error else msg
+                        continue
+                    if l_path not in seen_linked_paths:
+                        seen_linked_paths.add(l_path)
+                        resolved_linked_paths.append(l_path)
+
                 if entry.supersedes_uuid:
                     if entry.supersedes_uuid in seen_supersedes:
                         msg = f"Duplicate supersedes_uuid target {entry.supersedes_uuid!r} within the same plan"
@@ -2931,6 +3102,7 @@ class MakuloreRepository:
                         locator=entry.locator,
                         supersedes_uuid=entry.supersedes_uuid,
                         source_ref=entry.source_ref,
+                        linked_title_paths=resolved_linked_paths,
                         error=final_error,
                     )
                 )
@@ -3119,6 +3291,31 @@ class MakuloreRepository:
                         now,
                     ),
                 )
+                linked_paths: list[str] = []
+                seen_link_ids: set[str] = set()
+                for lref in entry.linked_title_refs:
+                    lt_row = self._resolve_active_title(
+                        conn,
+                        lref,
+                        archived_error=f"Linked title {lref!r} is archived and cannot be linked",
+                    )
+                    lt_id = str(lt_row["id"])
+                    lt_path = full_title_path(lt_row["folder_path"], lt_row["slug"])
+                    if lt_id == title_id:
+                        raise ValidationError(
+                            f"Cannot link a record to its own Title ({lt_path!r})"
+                        )
+                    if lt_id not in seen_link_ids:
+                        seen_link_ids.add(lt_id)
+                        linked_paths.append(lt_path)
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO record_links (record_uuid, target_title_id, created_at)
+                            VALUES (?, ?, ?)
+                            """,
+                            (rec_uuid, lt_id, now),
+                        )
+
                 src_title = source_titles.get(entry.source_uuid, entry.source_uuid[:8])
                 heading_label = " / ".join(entry.heading_path)
                 ingest_changes: dict[str, Any] = {
@@ -3128,6 +3325,8 @@ class MakuloreRepository:
                 }
                 if clean_locator:
                     ingest_changes["locator"] = clean_locator
+                if linked_paths:
+                    ingest_changes["linked_titles"] = linked_paths
                 self._log_curation_event(
                     conn,
                     title_id=str(title_id),
@@ -3213,7 +3412,11 @@ class MakuloreRepository:
         )
 
     def _fetch_record_with_title(
-        self, conn: sqlite3.Connection, record_uuid: str
+        self,
+        conn: sqlite3.Connection,
+        record_uuid: str,
+        *,
+        include_archived_links: bool = False,
     ) -> RecordWithTitle:
         row = conn.execute(
             f"{_RECORD_WITH_TITLE_SQL} WHERE r.uuid = ?",
@@ -3221,10 +3424,18 @@ class MakuloreRepository:
         ).fetchone()
         if row is None:
             raise NotFoundError(f"Record {record_uuid!r} not found")
-        return self._row_to_record_with_title(conn, row)
+        return self._row_to_record_with_title(
+            conn, row, include_archived_links=include_archived_links
+        )
 
     def update_record(
-        self, record_uuid: str, data: RecordUpdate, *, actor: str = "system"
+        self,
+        record_uuid: str,
+        data: RecordUpdate,
+        *,
+        actor: str = "system",
+        preserve_archived_links: bool = False,
+        include_archived_links: bool = False,
     ) -> tuple[RecordWithTitle, set[str]]:
         affected_title_ids: set[str] = set()
         with self.db.connection() as conn:
@@ -3310,6 +3521,66 @@ class MakuloreRepository:
                 if sup_row is None:
                     raise NotFoundError(f"Superseding record {new_sup_by!r} not found")
 
+            old_link_rows = conn.execute(
+                """
+                SELECT rl.target_title_id, t.folder_path, t.slug, t.status
+                FROM record_links rl
+                JOIN titles t ON t.id = rl.target_title_id
+                WHERE rl.record_uuid = ?
+                ORDER BY t.folder_path ASC, t.slug ASC
+                """,
+                (record_uuid,),
+            ).fetchall()
+            old_link_ids = [str(r["target_title_id"]) for r in old_link_rows]
+            old_link_paths = [
+                full_title_path(r["folder_path"], r["slug"]) for r in old_link_rows
+            ]
+            old_archived_links: dict[str, str] = {
+                str(r["target_title_id"]): full_title_path(r["folder_path"], r["slug"])
+                for r in old_link_rows
+                if str(r["status"]) == "archived"
+            }
+
+            links_changed = False
+            new_link_id_to_path: dict[str, str] = {}
+            if data.linked_title_ids is not None:
+                for raw_ref in data.linked_title_ids:
+                    cleaned_ref = raw_ref.strip()
+                    if not cleaned_ref:
+                        raise ValidationError("Linked title reference cannot be blank")
+                    lt_row = self._resolve_title_row(conn, cleaned_ref)
+                    if lt_row is None:
+                        raise NotFoundError(f"Linked title {cleaned_ref!r} not found")
+                    lt_id = str(lt_row["id"])
+                    lt_path = full_title_path(lt_row["folder_path"], lt_row["slug"])
+                    if lt_id == new_title_id:
+                        raise ValidationError(
+                            f"Cannot link a record to its own Title ({lt_path!r})"
+                        )
+                    if (
+                        str(lt_row["status"]) == "archived"
+                        and lt_id not in old_archived_links
+                    ):
+                        raise ValidationError(
+                            f"Cannot link record to archived title {lt_path!r}"
+                        )
+                    new_link_id_to_path[lt_id] = lt_path
+                if preserve_archived_links:
+                    for arch_id, arch_path in old_archived_links.items():
+                        if arch_id != new_title_id and arch_id not in new_link_id_to_path:
+                            new_link_id_to_path[arch_id] = arch_path
+                links_changed = set(new_link_id_to_path.keys()) != set(old_link_ids)
+            elif new_title_id != old_title_id and new_title_id in old_link_ids:
+                # Moving a record onto a Title it previously linked to drops the now-self link
+                new_link_id_to_path = {
+                    str(r["target_title_id"]): full_title_path(
+                        r["folder_path"], r["slug"]
+                    )
+                    for r in old_link_rows
+                    if str(r["target_title_id"]) != new_title_id
+                }
+                links_changed = True
+
             changes: dict[str, Any] = {}
             summary_parts: list[str] = []
             heading_changed = (
@@ -3340,9 +3611,21 @@ class MakuloreRepository:
                     "new": new_sup_by,
                 }
                 summary_parts.append("superseded_by")
+            if links_changed:
+                new_link_paths = sorted(new_link_id_to_path.values())
+                changes["linked_titles"] = {
+                    "old": old_link_paths,
+                    "new": new_link_paths,
+                }
+                summary_parts.append("links")
 
             if not changes:
-                return self._fetch_record_with_title(conn, record_uuid), set()
+                return (
+                    self._fetch_record_with_title(
+                        conn, record_uuid, include_archived_links=include_archived_links
+                    ),
+                    set(),
+                )
 
             conn.execute(
                 """
@@ -3362,6 +3645,18 @@ class MakuloreRepository:
                     record_uuid,
                 ),
             )
+            if links_changed:
+                conn.execute(
+                    "DELETE FROM record_links WHERE record_uuid = ?", (record_uuid,)
+                )
+                for target_tid in sorted(new_link_id_to_path.keys()):
+                    conn.execute(
+                        """
+                        INSERT INTO record_links (record_uuid, target_title_id, created_at)
+                        VALUES (?, ?, ?)
+                        """,
+                        (record_uuid, target_tid, now),
+                    )
             for tid in affected_title_ids:
                 conn.execute("UPDATE titles SET updated_at = ? WHERE id = ?", (now, tid))
 
@@ -3405,7 +3700,12 @@ class MakuloreRepository:
             for tid in affected_title_ids:
                 self._fts_sync_title_headings(conn, tid)
 
-            return self._fetch_record_with_title(conn, record_uuid), affected_title_ids
+            return (
+                self._fetch_record_with_title(
+                    conn, record_uuid, include_archived_links=include_archived_links
+                ),
+                affected_title_ids,
+            )
 
     def delete_record(self, record_uuid: str, *, actor: str = "system") -> set[str]:
         now = utc_now()
@@ -3456,8 +3756,13 @@ class MakuloreRepository:
                 (limit,),
             ).fetchall()
             hpath_map = self._batch_heading_paths_for_rows(conn, rows)
+            links_map = self._load_record_links_map(
+                conn, [str(r["uuid"]) for r in rows], include_archived=False
+            )
             return [
-                self._row_to_record_with_title(conn, r, heading_path_map=hpath_map)
+                self._row_to_record_with_title(
+                    conn, r, heading_path_map=hpath_map, linked_titles_map=links_map
+                )
                 for r in rows
             ]
 
@@ -4357,10 +4662,19 @@ class MakuloreRepository:
                         """,
                         ordered_selected,
                     )
+                    links_map = self._load_record_links_map(
+                        conn,
+                        [str(rr["uuid"]) for rr in r_rows],
+                        include_archived=req.include_inactive,
+                    )
                     for rr in r_rows:
                         hid = str(rr["heading_id"])
                         records_by_h.setdefault(hid, []).append(
-                            self._row_to_record_summary(rr, hpath_by_id.get(hid, []))
+                            self._row_to_record_summary(
+                                rr,
+                                hpath_by_id.get(hid, []),
+                                linked_titles=links_map.get(str(rr["uuid"]), []),
+                            )
                         )
 
                 selected_headings = [
@@ -4716,9 +5030,14 @@ class MakuloreRepository:
             records_truncated = len(selected_uuids) < total_matching
             selected_rows = [candidate_rows_by_uuid[uid] for uid in selected_uuids]
             hpath_map = self._batch_heading_paths_for_rows(conn, selected_rows)
+            links_map = self._load_record_links_map(
+                conn, selected_uuids, include_archived=False
+            )
             out_records: list[AskRetrievedRecord] = []
             for rr in selected_rows:
-                base_rec = self._row_to_record_with_title(conn, rr, heading_path_map=hpath_map)
+                base_rec = self._row_to_record_with_title(
+                    conn, rr, heading_path_map=hpath_map, linked_titles_map=links_map
+                )
                 out_records.append(
                     AskRetrievedRecord(
                         **base_rec.model_dump(),

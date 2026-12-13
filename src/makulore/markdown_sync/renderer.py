@@ -37,9 +37,13 @@ def is_safe_http_url(url: str) -> bool:
     return lower.startswith("http://") or lower.startswith("https://")
 
 
+def _escape_md_link_label(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+
+
 def _format_source_link(rec: RecordSummary) -> str:
     label = rec.source_title or rec.source_filename or rec.source_url or rec.source_id[:8]
-    safe_label = label.replace("[", "\\[").replace("]", "\\]")
+    safe_label = _escape_md_link_label(label)
     if rec.source_type == "url" and rec.source_url and is_safe_http_url(rec.source_url):
         safe_url = (
             rec.source_url.strip()
@@ -83,14 +87,27 @@ def _render_record_block(rec: RecordSummary) -> list[str]:
     date_part = rec.created_at[:10] if rec.created_at else ""
     source_link = _format_source_link(rec)
     safe_body = _close_unclosed_fences(rec.content_md.strip())
+    meta_line = (
+        f"> Source: {source_link} | Record: [`{short_id}`](#rec-{rec.uuid}) "
+        f"| By `{rec.ingested_by}` on {date_part}"
+    )
+    active_links = [lt for lt in rec.linked_titles if lt.status == "active"]
     lines: list[str] = [
         f'<a id="rec-{rec.uuid}"></a>',
         "",
         safe_body,
         "",
-        f"> Source: {source_link} | Record: [`{short_id}`](#rec-{rec.uuid}) | By `{rec.ingested_by}` on {date_part}",
-        "",
     ]
+    if active_links:
+        links_md = " · ".join(
+            f"[{_escape_md_link_label(lt.name)}](/kb/{lt.full_path})"
+            for lt in active_links
+        )
+        lines.append(f"{meta_line}  ")
+        lines.append(f"> Links: {links_md}")
+    else:
+        lines.append(meta_line)
+    lines.append("")
     return lines
 
 
@@ -313,22 +330,45 @@ class MarkdownSyncManager:
             return target
 
     def apply_title_update(
-        self, title: TitleDetail, old_relpath: str | None = None
+        self,
+        title: TitleDetail,
+        old_relpath: str | None = None,
+        *,
+        repo: MakuloreRepository | None = None,
     ) -> Path | None:
         """Write markdown for active titles, or remove stale .md files for archived titles."""
         if title.status != "active":
             self.delete_title_file(title.markdown_relpath)
             if old_relpath and old_relpath != title.markdown_relpath:
                 self.delete_title_file(old_relpath)
-            return None
-        return self.write_title(title, old_relpath=old_relpath)
+            result = None
+        else:
+            result = self.write_title(title, old_relpath=old_relpath)
+        if repo is not None:
+            ref_ids = repo.list_referencing_title_ids([title.id]) - {title.id}
+            if ref_ids:
+                self.sync_titles(repo, ref_ids)
+        return result
+
+    def sync_moved_titles(
+        self, repo: MakuloreRepository, moved_titles: list[tuple[str, str]]
+    ) -> None:
+        moved_ids = {tid for tid, _ in moved_titles}
+        for tid, old_relpath in moved_titles:
+            self.sync_title(repo, tid, old_relpath=old_relpath)
+        if moved_ids:
+            ref_ids = repo.list_referencing_title_ids(sorted(moved_ids)) - moved_ids
+            if ref_ids:
+                self.sync_titles(repo, ref_ids)
 
     def sync_title(
         self, repo: MakuloreRepository, title_id: str, old_relpath: str | None = None
     ) -> Path | None:
         with self._lock:
             try:
-                detail = repo.get_title_by_ref(title_id, include_inactive=False)
+                detail = repo.get_title_by_ref(
+                    title_id, include_inactive=False, include_backlinks=False
+                )
             except NotFoundError:
                 if old_relpath:
                     self.delete_title_file(old_relpath)

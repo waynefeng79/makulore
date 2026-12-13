@@ -5,6 +5,7 @@
   'locator': 'Locator',
   'status': 'Status',
   'superseded_by_uuid': 'Superseded by',
+  'linked_titles': 'Linked titles',
   'order': 'Heading order',
   'parent': 'Parent',
   'position': 'Position',
@@ -39,9 +40,10 @@
           </div>
         {% elif val is mapping and 'old' in val and 'new' in val %}
           {% if val.old is iterable and val.old is not string and val.old is not mapping %}
-            <span class="diff-old-inline">{{ val.old | join(' → ') }}</span>
+            {% set list_sep = ', ' if key == 'linked_titles' else ' → ' %}
+            <span class="diff-old-inline">{{ (val.old | join(list_sep)) or '—' }}</span>
             <span class="diff-arrow">&rarr;</span>
-            <span class="diff-new-inline">{{ val.new | join(' → ') }}</span>
+            <span class="diff-new-inline">{{ (val.new | join(list_sep)) or '—' }}</span>
           {% elif key == 'superseded_by_uuid' %}
             <span class="diff-old-inline" title="{{ val.old or '' }}">{{ val.old[:8] if val.old else '—' }}</span>
             <span class="diff-arrow">&rarr;</span>
@@ -51,6 +53,8 @@
             <span class="diff-arrow">&rarr;</span>
             <span class="diff-new-inline">{{ val.new if (val.new is not none and val.new != '') else '—' }}</span>
           {% endif %}
+        {% elif val is iterable and val is not string and val is not mapping %}
+          <span class="diff-snapshot-val">{{ (val | join(', ')) or '—' }}</span>
         {% else %}
           <span class="diff-snapshot-val">{{ val if (val is not none and val != '') else '—' }}</span>
         {% endif %}

@@ -190,5 +190,26 @@
   <div class="card wiki-body">
     {{ wiki_html | safe }}
   </div>
+  {% if title_detail.backlinks %}
+    <div class="card backlinks-card">
+      <h2 class="backlinks-heading">Linked From ({{ title_detail.backlinks | length }})</h2>
+      <ul class="backlinks-list">
+        {% for bl in title_detail.backlinks %}
+          <li class="backlink-item">
+            <div class="backlink-header">
+              <a class="backlink-title" href="/kb/{{ bl.source_title_full_path }}#rec-{{ bl.record_uuid }}">{{ bl.source_title_name }}</a>
+              <code class="backlink-path">{{ bl.source_title_full_path }}</code>
+              {% if bl.heading_path %}
+                <span class="backlink-heading">&rsaquo; {{ bl.heading_path | join(' > ') }}</span>
+              {% endif %}
+            </div>
+            {% if bl.snippet %}
+              <div class="backlink-snippet">{{ bl.snippet }}</div>
+            {% endif %}
+          </li>
+        {% endfor %}
+      </ul>
+    </div>
+  {% endif %}
 {% endif %}
 {% endblock %}

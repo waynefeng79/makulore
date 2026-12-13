@@ -1776,3 +1776,181 @@ def test_author_web_ui_create_title_in_existing_folder_only(tmp_path: Path) -> N
         == 403
     )
     assert author_client.get("/manage/folders/new").status_code == 403
+
+
+def test_web_ui_wiki_links_curate_edit_archive_and_backlinks(tmp_path: Path) -> None:
+    """Wiki HTML hides archived links and shows backlinks; Curate shows hidden links when active_only=0 and edits links."""
+    cfg = ServerConfig(
+        data_dir=tmp_path / "data",
+        auth_mode="token",
+        admin_user="admin",
+        admin_password="pw",
+        admin_token="mk_links_web_admin",
+    )
+    app = create_app(cfg)
+    client = TestClient(app)
+    client.post("/login", data={"username": "admin", "password": "pw"}, follow_redirects=False)
+    hdr = {"Authorization": "Bearer mk_links_web_admin"}
+
+    t_a = client.post("/api/v1/titles", headers=hdr, json={"folder_path": "eng", "name": "Gateway"}).json()
+    t_b = client.post("/api/v1/titles", headers=hdr, json={"folder_path": "eng", "name": "Auth"}).json()
+    t_c = client.post("/api/v1/titles", headers=hdr, json={"folder_path": "eng", "name": "Billing"}).json()
+    src = client.post(
+        "/api/v1/sources/url",
+        headers=hdr,
+        json={"canonical_url": "https://example.com/gw", "title": "Gateway Spec"},
+    ).json()
+    commit = client.post(
+        "/api/v1/ingest/commit",
+        headers=hdr,
+        json={
+            "primary_source_uuid": src["uuid"],
+            "entries": [
+                {
+                    "title_ref": t_a["id"],
+                    "heading_path": ["Routing"],
+                    "content_md": "**Auth check**\n\nGateway delegates auth verification.",
+                    "source_uuid": src["uuid"],
+                    "linked_title_refs": [t_b["full_path"]],
+                }
+            ],
+        },
+    ).json()
+    rec_uuid = commit["created_records"][0]["uuid"]
+
+    def _wiki_body(html_text: str) -> str:
+        return html_text.split('<div class="card wiki-body">', 1)[1]
+
+    # Wiki page shows outgoing link and target page shows backlink
+    wiki_a = client.get("/kb/eng/gateway")
+    assert wiki_a.status_code == 200
+    assert 'href="/kb/eng/auth"' in _wiki_body(wiki_a.text)
+
+    wiki_b = client.get("/kb/eng/auth")
+    assert wiki_b.status_code == 200
+    assert "Linked From (1)" in wiki_b.text
+    assert f'/kb/eng/gateway#rec-{rec_uuid}' in wiki_b.text
+
+    # Archive Auth -> hidden from Wiki HTML & Curate active_only=1, visible in Curate active_only=0
+    assert (
+        client.patch(
+            f"/api/v1/titles/{t_b['id']}",
+            headers=hdr,
+            json={"status": "archived"},
+        ).status_code
+        == 200
+    )
+    wiki_a_arch = client.get("/kb/eng/gateway")
+    assert 'href="/kb/eng/auth"' not in _wiki_body(wiki_a_arch.text)
+
+    curate_active = client.get("/kb/eng/gateway?mode=manage")
+    assert "eng/auth (archived)" not in curate_active.text
+
+    curate_all = client.get("/kb/eng/gateway?mode=manage&active_only=0")
+    assert "eng/auth (archived)" in curate_all.text
+
+    # Edit record in active_only=1 adding Billing link -> preserves hidden archived Auth link
+    edit_resp = client.post(
+        f"/records/{rec_uuid}/edit",
+        data={
+            "content_md": "**Auth check**\n\nGateway delegates auth and billing.",
+            "locator": "",
+            "title_id": t_a["id"],
+            "heading_path_str": "Routing",
+            "status_val": "active",
+            "linked_title_ids": [t_c["id"]],
+            "active_only": "1",
+        },
+        follow_redirects=False,
+    )
+    assert edit_resp.status_code == 303
+    assert 'href="/kb/eng/billing"' in _wiki_body(client.get("/kb/eng/gateway").text)
+
+    # Restore Auth -> both Auth and Billing links appear on Wiki page
+    assert (
+        client.patch(
+            f"/api/v1/titles/{t_b['id']}",
+            headers=hdr,
+            json={"status": "active"},
+        ).status_code
+        == 200
+    )
+    wiki_a_restored = client.get("/kb/eng/gateway")
+    assert 'href="/kb/eng/auth"' in _wiki_body(wiki_a_restored.text)
+    assert 'href="/kb/eng/billing"' in _wiki_body(wiki_a_restored.text)
+
+    # Edit record in active_only=0 removing Auth link -> only Billing remains
+    edit_rm = client.post(
+        f"/records/{rec_uuid}/edit",
+        data={
+            "content_md": "**Auth check**\n\nGateway delegates billing.",
+            "locator": "",
+            "title_id": t_a["id"],
+            "heading_path_str": "Routing",
+            "status_val": "active",
+            "linked_title_ids": [t_c["id"]],
+            "active_only": "0",
+        },
+        follow_redirects=False,
+    )
+    assert edit_rm.status_code == 303
+    wiki_a_final = client.get("/kb/eng/gateway")
+    assert 'href="/kb/eng/auth"' not in _wiki_body(wiki_a_final.text)
+    assert 'href="/kb/eng/billing"' in _wiki_body(wiki_a_final.text)
+
+    # PATCH /api/v1/records/{uuid} with linked_title_ids: blank rejected, default omits archived links
+    assert (
+        client.patch(
+            f"/api/v1/records/{rec_uuid}",
+            headers=hdr,
+            json={"linked_title_ids": ["  "]},
+        ).status_code
+        == 422
+    )
+    patch_res = client.patch(
+        f"/api/v1/records/{rec_uuid}",
+        headers=hdr,
+        json={"linked_title_ids": [t_b["id"], t_c["id"]]},
+    )
+    assert patch_res.status_code == 200
+    assert sorted(lt["full_path"] for lt in patch_res.json()["linked_titles"]) == [
+        "eng/auth",
+        "eng/billing",
+    ]
+
+    # Archive Auth then PATCH record content -> response omits archived link without dropping it
+    client.patch(f"/api/v1/titles/{t_b['id']}", headers=hdr, json={"status": "archived"})
+    patch_content = client.patch(
+        f"/api/v1/records/{rec_uuid}",
+        headers=hdr,
+        json={"content_md": "**Auth check**\n\nGateway delegates auth & billing."},
+    )
+    assert patch_content.status_code == 200
+    assert [lt["full_path"] for lt in patch_content.json()["linked_titles"]] == ["eng/billing"]
+
+    # Put Billing inside a separate folder 'core' and rename 'core' -> 'platform': external Gateway syncs immediately
+    assert (
+        client.patch(
+            f"/api/v1/titles/{t_c['id']}",
+            headers=hdr,
+            json={"folder_path": "core"},
+        ).status_code
+        == 200
+    )
+    assert 'href="/kb/core/billing"' in _wiki_body(client.get("/kb/eng/gateway").text)
+    rename_resp = client.post(
+        "/api/v1/folders/rename",
+        headers=hdr,
+        json={"old_path": "core", "new_path": "platform"},
+    )
+    assert rename_resp.status_code == 200
+    assert 'href="/kb/platform/billing"' in _wiki_body(client.get("/kb/eng/gateway").text)
+    assert (cfg.kb_dir / "eng" / "gateway.md").read_text(encoding="utf-8").find(
+        "/kb/platform/billing"
+    ) != -1
+
+    # Ambiguous bare slug on /manage/titles/{id}/delete is handled gracefully (303 redirect, not 500/422)
+    client.post("/api/v1/titles", headers=hdr, json={"folder_path": "eng", "name": "Shared"})
+    client.post("/api/v1/titles", headers=hdr, json={"folder_path": "platform", "name": "Shared"})
+    ambig_del = client.post("/manage/titles/shared/delete", follow_redirects=False)
+    assert ambig_del.status_code == 303

@@ -103,6 +103,15 @@ CREATE INDEX IF NOT EXISTS idx_records_status_title_id ON records(status, title_
 CREATE INDEX IF NOT EXISTS idx_records_status_created ON records(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_records_superseded_by ON records(superseded_by_uuid) WHERE superseded_by_uuid IS NOT NULL;
 
+CREATE TABLE IF NOT EXISTS record_links (
+    record_uuid TEXT NOT NULL REFERENCES records(uuid) ON DELETE CASCADE,
+    target_title_id TEXT NOT NULL REFERENCES titles(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (record_uuid, target_title_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_record_links_target_title ON record_links(target_title_id);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(
     entity_type UNINDEXED,
     entity_id UNINDEXED,

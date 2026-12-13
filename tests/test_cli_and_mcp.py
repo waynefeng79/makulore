@@ -2393,3 +2393,45 @@ def test_mcp_author_proposes_new_title_in_existing_folder_and_commits_atomically
     assert detail.status_code == 200
     assert "Keep numbers exact." in detail.json()["effective_system_prompt"]
     assert (cfg.kb_dir / "eng" / "payments-api.md").is_file()
+
+    # Follow-up MCP ingest with linked_title_refs linking to eng/payments-api & surfaced in ask_retrieve
+    doc2 = tmp_path / "billing_notes.md"
+    doc2.write_text("# Billing\n\nBilling calls Payments API webhooks.\n", encoding="utf-8")
+    prep2 = mcp_mod.prepare_ingestion_tool(target=str(doc2))
+    val2 = mcp_mod.validate_ingestion_plan(
+        plan_template_path=prep2["plan_template_path"],
+        new_titles=[{"folder_path": "eng", "name": "Billing"}],
+        entries=[
+            {
+                "title_ref": "eng/billing",
+                "heading_path": ["Integration"],
+                "content_md": "**Webhook hook**\n\nBilling listens to Payments API webhooks.",
+                "linked_title_refs": ["eng/payments-api"],
+            }
+        ],
+    )
+    assert val2["valid"] is True, val2["errors"]
+    assert val2["entries"][0]["linked_title_paths"] == ["eng/payments-api"]
+    com2 = mcp_mod.commit_ingestion_plan(
+        plan_template_path=prep2["plan_template_path"],
+        new_titles=[{"folder_path": "eng", "name": "Billing"}],
+        entries=[
+            {
+                "title_ref": "eng/billing",
+                "heading_path": ["Integration"],
+                "content_md": "**Webhook hook**\n\nBilling listens to Payments API webhooks.",
+                "linked_title_refs": ["eng/payments-api"],
+            }
+        ],
+    )
+    assert com2["created_records"][0]["linked_titles"][0]["full_path"] == "eng/payments-api"
+
+    ask_p = mcp_mod.ask_prepare(question="How does Billing integrate with Payments API?")
+    billing_hids = [
+        h["id"]
+        for t in ask_p["titles"]
+        if t["path"] == "eng/billing"
+        for h in t["headings"]
+    ]
+    ask_r = mcp_mod.ask_retrieve(ask_id=ask_p["ask_id"], heading_ids=billing_hids)
+    assert ask_r["records"][0]["linked_titles"] == ["eng/payments-api"]

@@ -303,8 +303,7 @@ def rename_folder(
         system_prompt=payload.system_prompt,
         actor=_actor_label(user),
     )
-    for tid, old_relpath in moved_titles:
-        sync.sync_title(repo, tid, old_relpath=old_relpath)
+    sync.sync_moved_titles(repo, moved_titles)
     return renamed
 
 
@@ -487,7 +486,7 @@ def update_title(
     user: UserPublic = Depends(require_admin),
 ) -> TitleDetail:
     updated, old_relpath = repo.update_title(title_ref, payload, actor=_actor_label(user))
-    sync.apply_title_update(updated, old_relpath=old_relpath)
+    sync.apply_title_update(updated, old_relpath=old_relpath, repo=repo)
     return updated
 
 
@@ -498,8 +497,11 @@ def delete_title(
     sync: MarkdownSyncManager = Depends(get_sync),
     _: UserPublic = Depends(require_admin),
 ) -> dict[str, str]:
+    ref_titles = repo.list_referencing_title_ids([title_ref])
     relpath = repo.delete_title(title_ref)
     sync.delete_title_file(relpath)
+    if ref_titles:
+        sync.sync_titles(repo, ref_titles)
     return {"deleted": title_ref, "markdown_removed": relpath}
 
 

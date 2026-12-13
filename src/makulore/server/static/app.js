@@ -610,12 +610,109 @@
     box.setAttribute("data-hydrated", "1");
   }
 
+  function buildLinkChip(id, label, archived) {
+    var chip = document.createElement("span");
+    chip.className = "link-chip" + (archived ? " link-chip-archived" : "");
+    chip.setAttribute("data-link-chip", id);
+    chip.setAttribute("data-link-label", label);
+    chip.setAttribute("data-link-archived", archived ? "1" : "0");
+
+    var hidden = document.createElement("input");
+    hidden.type = "hidden";
+    hidden.name = "linked_title_ids";
+    hidden.value = id;
+    chip.appendChild(hidden);
+
+    var text = document.createElement("span");
+    text.textContent = label;
+    chip.appendChild(text);
+
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "link-chip-remove";
+    btn.setAttribute("data-remove-link-chip", "");
+    btn.title = "Remove link";
+    btn.setAttribute("aria-label", "Remove link");
+    btn.textContent = "\u00d7";
+    chip.appendChild(btn);
+    return chip;
+  }
+
+  function refreshLinkedTitlePicker(editor) {
+    if (!editor) return;
+    var picker = editor.querySelector("select[data-linked-title-picker]");
+    var chipsWrap = editor.querySelector("[data-linked-chips]");
+    if (!picker || !chipsWrap) return;
+
+    var form = editor.closest("form[data-record-edit-form]");
+    var ownerSelect = form ? form.querySelector("select[name='title_id']") : null;
+    var ownerId =
+      (ownerSelect && ownerSelect.value) ||
+      editor.getAttribute("data-owner-title-id") ||
+      "";
+
+    var selectedIds = {};
+    Array.prototype.slice
+      .call(chipsWrap.querySelectorAll("[data-link-chip]"))
+      .forEach(function (chip) {
+        var cid = chip.getAttribute("data-link-chip") || "";
+        if (cid && cid === ownerId) {
+          chip.remove();
+          return;
+        }
+        if (cid) selectedIds[cid] = true;
+      });
+
+    while (picker.firstChild) {
+      picker.removeChild(picker.firstChild);
+    }
+    var placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = "+ Add linked title...";
+    picker.appendChild(placeholder);
+
+    var titles = (getCurateCatalog().titles || []).filter(function (t) {
+      return t.id && t.id !== ownerId && !selectedIds[t.id] && !t.archived;
+    });
+    titles.forEach(function (t) {
+      var opt = document.createElement("option");
+      opt.value = t.id;
+      opt.textContent = t.full_path;
+      picker.appendChild(opt);
+    });
+    picker.value = "";
+  }
+
+  function hydrateLinkedTitlesEditor(editor) {
+    if (!editor) return;
+    if (editor.getAttribute("data-hydrated") !== "1") {
+      var chipsWrap = editor.querySelector("[data-linked-chips]");
+      var initial = [];
+      if (chipsWrap) {
+        Array.prototype.slice
+          .call(chipsWrap.querySelectorAll("[data-link-chip]"))
+          .forEach(function (chip) {
+            initial.push({
+              id: chip.getAttribute("data-link-chip") || "",
+              label: chip.getAttribute("data-link-label") || "",
+              archived: chip.getAttribute("data-link-archived") === "1",
+            });
+          });
+      }
+      editor._initialLinks = initial;
+      editor.setAttribute("data-hydrated", "1");
+    }
+    refreshLinkedTitlePicker(editor);
+  }
+
   function hydrateRecordForm(form) {
     if (!form) return;
     var sel = form.querySelector("select[data-lazy-titles]");
     if (sel) hydrateTitleSelect(sel);
     var box = form.querySelector("[data-superseded-combobox]");
     if (box) hydrateSupersededCombobox(box);
+    var linkEditor = form.querySelector("[data-linked-titles-editor]");
+    if (linkEditor) hydrateLinkedTitlesEditor(linkEditor);
   }
 
   document.addEventListener(
@@ -935,11 +1032,60 @@
         commitOption(parts, initVal, initLabel);
         closeCombobox(parts, false);
       }
+      var linkEditor = form.querySelector("[data-linked-titles-editor]");
+      if (linkEditor && Array.isArray(linkEditor._initialLinks)) {
+        var chipsWrap = linkEditor.querySelector("[data-linked-chips]");
+        if (chipsWrap) {
+          while (chipsWrap.firstChild) {
+            chipsWrap.removeChild(chipsWrap.firstChild);
+          }
+          linkEditor._initialLinks.forEach(function (item) {
+            if (item.id) {
+              chipsWrap.appendChild(buildLinkChip(item.id, item.label, item.archived));
+            }
+          });
+        }
+        refreshLinkedTitlePicker(linkEditor);
+      }
       var details = form.closest("details");
       if (details) {
         details.open = false;
       }
     }, 0);
+  });
+
+  // Linked Titles editor: add chip on select, remove chip on x, refresh on owner title change
+  document.addEventListener("change", function (ev) {
+    var target = ev.target;
+    if (!target || !target.matches) return;
+    if (target.matches("select[data-linked-title-picker]")) {
+      var val = target.value;
+      if (!val) return;
+      var editor = target.closest("[data-linked-titles-editor]");
+      var chipsWrap = editor ? editor.querySelector("[data-linked-chips]") : null;
+      if (!editor || !chipsWrap) return;
+      var label =
+        target.selectedOptions && target.selectedOptions[0]
+          ? target.selectedOptions[0].textContent || val
+          : val;
+      chipsWrap.appendChild(buildLinkChip(val, label, false));
+      refreshLinkedTitlePicker(editor);
+      return;
+    }
+    if (target.matches("select[data-lazy-titles]")) {
+      var form = target.closest("form[data-record-edit-form]");
+      var linkEd = form ? form.querySelector("[data-linked-titles-editor]") : null;
+      if (linkEd) refreshLinkedTitlePicker(linkEd);
+    }
+  });
+
+  document.addEventListener("click", function (ev) {
+    var btn = ev.target && ev.target.closest ? ev.target.closest("[data-remove-link-chip]") : null;
+    if (!btn) return;
+    var chip = btn.closest("[data-link-chip]");
+    var editor = btn.closest("[data-linked-titles-editor]");
+    if (chip) chip.remove();
+    if (editor) refreshLinkedTitlePicker(editor);
   });
 
   // Title History tab: live filter across curation events

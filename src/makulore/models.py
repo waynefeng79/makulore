@@ -121,6 +121,22 @@ class HeadingNode(BaseModel):
     records: list[RecordSummary] = Field(default_factory=list)
 
 
+class LinkedTitleItem(BaseModel):
+    id: str
+    full_path: str
+    name: str
+    status: TitleStatus = "active"
+
+
+class BacklinkItem(BaseModel):
+    record_uuid: str
+    source_title_id: str
+    source_title_full_path: str
+    source_title_name: str
+    heading_path: list[str] = Field(default_factory=list)
+    snippet: str = ""
+
+
 class RecordSummary(BaseModel):
     uuid: str
     title_id: str
@@ -135,6 +151,7 @@ class RecordSummary(BaseModel):
     locator: str = ""
     status: RecordStatus = "active"
     superseded_by_uuid: str | None = None
+    linked_titles: list[LinkedTitleItem] = Field(default_factory=list)
     ingested_by: str
     created_at: str
     updated_at: str
@@ -188,6 +205,7 @@ class TitleDetail(BaseModel):
     created_at: str
     updated_at: str
     headings: list[HeadingNode] = Field(default_factory=list)
+    backlinks: list[BacklinkItem] = Field(default_factory=list)
     markdown_relpath: str = ""
 
 
@@ -280,6 +298,7 @@ class RecordUpdate(BaseModel):
     heading_path: list[str] | None = None
     status: RecordStatus | None = None
     superseded_by_uuid: str | None = None
+    linked_title_ids: list[BoundedItemStr] | None = Field(default=None, max_length=50)
 
     @field_validator("heading_path")
     @classmethod
@@ -291,7 +310,7 @@ class RecordUpdate(BaseModel):
 
 class IngestionPlanEntry(BaseModel):
     title_ref: str = Field(
-        description="Title ID or 'folder_path/slug' (or bare 'slug') matching an existing Title."
+        description="Title ID or 'folder_path/slug' (or bare 'slug') matching an existing or proposed Title."
     )
     heading_path: list[str] = Field(
         min_length=1,
@@ -301,6 +320,7 @@ class IngestionPlanEntry(BaseModel):
     locator: str = ""
     supersedes_uuid: str | None = None
     source_ref: str = "primary"
+    linked_title_refs: list[BoundedItemStr] = Field(default_factory=list, max_length=50)
 
     @field_validator("heading_path")
     @classmethod
@@ -346,6 +366,7 @@ class CommitEntryPayload(BaseModel):
     locator: str = ""
     supersedes_uuid: str | None = None
     source_uuid: str
+    linked_title_refs: list[BoundedItemStr] = Field(default_factory=list, max_length=50)
 
     @field_validator("heading_path")
     @classmethod
@@ -386,6 +407,7 @@ class ValidationEntryResult(BaseModel):
     locator: str = ""
     supersedes_uuid: str | None = None
     source_ref: str = "primary"
+    linked_title_paths: list[str] = Field(default_factory=list)
     error: str | None = None
 
 
@@ -770,6 +792,8 @@ class AskRetrieveResponse(BaseModel):
                 item["locator"] = r.locator
             if r.source_url:
                 item["source_url"] = r.source_url
+            if r.linked_titles:
+                item["linked_titles"] = [lt.full_path for lt in r.linked_titles]
             if r.matched_by:
                 item["matched_by"] = r.matched_by
             records.append(item)

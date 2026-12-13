@@ -483,9 +483,13 @@ def title_wiki_page(
         if mode == "wiki"
         else {}
     )
-    curate_titles = [{"id": t.id, "full_path": t.full_path} for t in all_titles]
+    curate_titles: list[dict[str, Any]] = [
+        {"id": t.id, "full_path": t.full_path} for t in all_titles
+    ]
     if mode == "manage" and detail.status == "archived" and all(t.id != detail.id for t in all_titles):
-        curate_titles.append({"id": detail.id, "full_path": f"{detail.full_path} (archived)"})
+        curate_titles.append(
+            {"id": detail.id, "full_path": f"{detail.full_path} (archived)", "archived": True}
+        )
     curate_catalog_payload = {
         "titles": curate_titles,
         "records": title_active_records,
@@ -527,6 +531,7 @@ def web_edit_record(
     heading_path_str: str = Form(...),
     status_val: str = Form(default="active"),
     superseded_by_uuid: str = Form(default=""),
+    linked_title_ids: list[str] = Form(default=[]),
     active_only: str = Form(default="1"),
     user: UserPublic | None = Depends(get_current_user_optional),
     repo: MakuloreRepository = Depends(get_repo),
@@ -545,6 +550,7 @@ def web_edit_record(
     if not heading_path:
         heading_path = ["General"]
     clean_sup = (superseded_by_uuid.strip() or None) if status_val == "superseded" else None
+    clean_links = [tid.strip() for tid in linked_title_ids if tid and tid.strip()]
     try:
         payload = RecordUpdate(
             content_md=content_md,
@@ -553,8 +559,14 @@ def web_edit_record(
             heading_path=heading_path,
             status=status_val,  # type: ignore[arg-type]
             superseded_by_uuid=clean_sup,
+            linked_title_ids=clean_links,
         )
-        updated, affected = repo.update_record(record_uuid, payload, actor=_actor_label(actor))
+        updated, affected = repo.update_record(
+            record_uuid,
+            payload,
+            actor=_actor_label(actor),
+            preserve_archived_links=(active_only != "0"),
+        )
     except NotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except (ValidationError, PydanticValidationError) as exc:
@@ -890,7 +902,7 @@ def edit_title_submit(
         )
         return templates.TemplateResponse(request, "title_form.html", ctx, status_code=400)
 
-    sync.apply_title_update(updated, old_relpath=old_relpath)
+    sync.apply_title_update(updated, old_relpath=old_relpath, repo=repo)
     return RedirectResponse(url=f"/kb/{updated.full_path}", status_code=status.HTTP_303_SEE_OTHER)
 
 
@@ -912,7 +924,7 @@ def _set_title_status_submit(
         )
     except NotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    sync.apply_title_update(updated, old_relpath=old_relpath)
+    sync.apply_title_update(updated, old_relpath=old_relpath, repo=repo)
     verb = "Archived" if new_status == "archived" else "Restored"
     return _redirect(return_to, "/manage/titles", msg=f"{verb} {updated.full_path}")
 
@@ -951,12 +963,16 @@ def delete_title_submit(
     sync: MarkdownSyncManager = Depends(get_sync),
 ) -> RedirectResponse:
     _require_web_admin(request, user)
+    ref_titles: set[str] = set()
     try:
+        ref_titles = repo.list_referencing_title_ids([title_id])
         relpath = repo.delete_title(title_id)
     except (NotFoundError, ValidationError):
         relpath = ""
     if relpath:
         sync.delete_title_file(relpath)
+        if ref_titles:
+            sync.sync_titles(repo, ref_titles)
     deleted_kb_path = f"/kb/{relpath[:-3]}" if relpath.endswith(".md") else ""
     target = _safe_return_to(return_to, "/manage/titles")
     target_path = urlsplit(target).path.rstrip("/")
@@ -1114,8 +1130,7 @@ def save_folder_submit(
                 f"/manage/folders/edit?path={quote(original_path)}",
                 error=str(exc),
             )
-        for tid, old_relpath in moved_titles:
-            sync.sync_title(repo, tid, old_relpath=old_relpath)
+        sync.sync_moved_titles(repo, moved_titles)
         orig_clean = original_path.strip().strip("/")
         msg_text = (
             f"Moved folder {orig_clean} to {saved.path}"

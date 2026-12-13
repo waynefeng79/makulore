@@ -360,6 +360,8 @@ def render_plan_preview(
         preview = truncate_text(entry.content_md, 100)
         if entry.locator:
             preview += f" [{entry.locator}]"
+        if entry.linked_title_paths:
+            preview += f" (links: {', '.join(entry.linked_title_paths)})"
         if entry.supersedes_uuid:
             preview += f" (supersedes {entry.supersedes_uuid[:8]})"
         table.add_row(
@@ -556,6 +558,7 @@ def commit_plan(
             locator=entry.locator,
             supersedes_uuid=entry.supersedes_uuid,
             source_uuid=source_uuid_map[entry.source_ref],
+            linked_title_refs=entry.linked_title_refs,
         )
         for entry in active_plan.entries
     ]

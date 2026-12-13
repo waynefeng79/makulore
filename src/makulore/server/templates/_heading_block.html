@@ -27,6 +27,14 @@
         {% if rec.superseded_by_uuid %}
           <span>Superseded by <a href="#rec-{{ rec.superseded_by_uuid }}">{{ rec.superseded_by_uuid[:8] }}</a></span>
         {% endif %}
+        {% if rec.linked_titles %}
+          <span class="record-links-inline">
+            Links:
+            {% for lt in rec.linked_titles %}
+              <a class="badge {% if lt.status == 'archived' %}badge-archived{% else %}badge-link{% endif %}" href="/kb/{{ lt.full_path }}">{{ lt.full_path }}{% if lt.status == 'archived' %} (archived){% endif %}</a>
+            {% endfor %}
+          </span>
+        {% endif %}
       </div>
 
       {% if can_curate %}
@@ -52,6 +60,23 @@
               <div class="form-group">
                 <label>Locator</label>
                 <input type="text" name="locator" value="{{ rec.locator }}">
+              </div>
+            </div>
+            <div class="form-group">
+              <label>Linked Titles</label>
+              <div class="linked-titles-editor" data-linked-titles-editor data-owner-title-id="{{ rec.title_id }}">
+                <div class="linked-titles-chips" data-linked-chips>
+                  {% for lt in rec.linked_titles %}
+                    <span class="link-chip {% if lt.status == 'archived' %}link-chip-archived{% endif %}" data-link-chip="{{ lt.id }}" data-link-label="{{ lt.full_path }}{% if lt.status == 'archived' %} (archived){% endif %}" data-link-archived="{{ '1' if lt.status == 'archived' else '0' }}">
+                      <input type="hidden" name="linked_title_ids" value="{{ lt.id }}">
+                      <span>{{ lt.full_path }}{% if lt.status == 'archived' %} (archived){% endif %}</span>
+                      <button type="button" class="link-chip-remove" data-remove-link-chip title="Remove link" aria-label="Remove link">&times;</button>
+                    </span>
+                  {% endfor %}
+                </div>
+                <select class="linked-titles-add" data-linked-title-picker aria-label="Add linked title">
+                  <option value="">+ Add linked title...</option>
+                </select>
               </div>
             </div>
             <div style="display:flex;gap:0.5rem;align-items:center;flex-wrap:wrap;">

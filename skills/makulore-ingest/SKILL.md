@@ -68,6 +68,7 @@ For each returned Title context (and only the chunks that matched it):
    - Only propose a **new** heading path when no existing heading is suitable. Name it for the topic, not for the individual record, even if it starts with just one record.
 4. If a new record directly updates or replaces an existing active record returned under `selected_headings`, set `supersedes_uuid` to the old record's UUID.
 5. Set `source_ref` to `"primary"` (or the attachment's `ref_id` such as `"att-1"` if the fact came from an extracted email attachment).
+6. If a record meaningfully references another active Title (or a proposed Title in `new_titles`), attach its path in `linked_title_refs` (e.g. `["eng/auth-service"]`) instead of embedding raw `[[...]]` link syntax inside `content_md`. Never link a record to its own Title, and link selectively (concrete cross-references only).
 
 ### Step 4: Validate, Preview, Edit & Commit (`validate_ingestion_plan` + `commit_ingestion_plan`)
 1. Validate your `entries` (and any proposed `new_titles`) directly with `plan_template_path` (which hydrates the full unchunked `source` without echoing `parsed_markdown`):
@@ -76,7 +77,7 @@ For each returned Title context (and only the chunks that matched it):
 2. Present a numbered preview in chat showing:
    - Source (and duplicate warning if applicable)
    - Any proposed **`[NEW TITLE]`** entries (target existing `folder_path`, `full_path`, `name`, `description`, and optional `system_prompt`)
-   - Each entry's target **Title** (marked `[NEW TITLE]` if newly proposed), **Heading Path** marked `[EXISTING]` or `[NEW]`, **Record content** (preserving any lists), `locator`, and any `supersedes_uuid`
+   - Each entry's target **Title** (marked `[NEW TITLE]` if newly proposed), **Heading Path** marked `[EXISTING]` or `[NEW]`, **Record content** (preserving any lists), `locator`, any `linked_title_refs`, and any `supersedes_uuid`
    - Ask the user to confirm or request edits (renaming/retargeting/dropping proposed Titles, reassigning Title/Heading, editing/splitting/dropping records, or—if authenticated as an admin in token mode—updating an existing Title's `description`/`system_prompt` via `update_title` / `makulore titles update`, archiving, or restoring).
 3. Apply any requested edits, re-validate if changed, and commit once confirmed (or immediately if the user explicitly requested hands-free batch ingestion):
    - Call MCP tool `commit_ingestion_plan(plan_template_path="<plan_template_path>", reingest_mode="append", new_titles=[...], entries=[...])` *(atomically creates any proposed Titles in existing folders + Headings + Records; or pass `plan_json={...}` / `plan_file_path="<plan_path>"`)*

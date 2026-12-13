@@ -1681,3 +1681,187 @@ def test_ingestion_plan_with_proposed_new_titles_and_atomicity(tmp_path: Path) -
     assert reg_report.entries[0].error is None
     assert reg_report.entries[1].title_status == "NEW"
     assert not any("eng/services/webhooks" in w for w in reg_report.warnings)
+
+
+def test_relational_record_links_lifecycle_archive_rename_delete(tmp_path: Path) -> None:
+    """Relational record_links validate strictly, render cleanly, survive archive/restore/rename, and cascade on delete."""
+    repo, sync = _setup_repo(tmp_path)
+    repo.upsert_folder(FolderUpsert(path="eng", description="Engineering"))
+
+    t_auth = repo.create_title(TitleCreate(folder_path="eng", name="Auth Service"))
+    t_pay = repo.create_title(TitleCreate(folder_path="eng", name="Payments"))
+    t_old = repo.create_title(TitleCreate(folder_path="eng", name="Legacy"))
+    repo.update_title(t_old.id, TitleUpdate(status="archived"))
+
+    src_spec = IngestionSourceSpec(
+        source_type="url",
+        title="Arch Notes",
+        canonical_url="https://example.com/arch",
+    )
+
+    # 1. Validation rejects missing, archived, and self-linked titles
+    bad_plan = IngestionPlan(
+        source=src_spec,
+        entries=[
+            IngestionPlanEntry(
+                title_ref="eng/payments",
+                heading_path=["Security"],
+                content_md="Uses Auth Service.",
+                linked_title_refs=["eng/payments", "eng/legacy", "eng/missing"],
+            )
+        ],
+    )
+    bad_report = repo.validate_plan(bad_plan)
+    assert bad_report.valid is False
+    assert any("own Title" in e for e in bad_report.errors)
+    assert any("archived" in e for e in bad_report.errors)
+    assert any("does not exist" in e for e in bad_report.errors)
+
+    # 2. Valid plan linking to both existing title and proposed new title
+    good_plan = IngestionPlan(
+        source=src_spec,
+        new_titles=[TitleCreate(folder_path="eng", name="Rate Limits")],
+        entries=[
+            IngestionPlanEntry(
+                title_ref="eng/payments",
+                heading_path=["Security"],
+                content_md="**Token check**\n\nValidates JWT tokens and applies tenant quotas.",
+                linked_title_refs=["eng/auth-service", "eng/rate-limits"],
+            ),
+            IngestionPlanEntry(
+                title_ref="eng/rate-limits",
+                heading_path=["Quotas"],
+                content_md="**Default cap**\n\n100 req/s.",
+            ),
+        ],
+    )
+    good_report = repo.validate_plan(good_plan)
+    assert good_report.valid is True, good_report.errors
+    assert good_report.entries[0].linked_title_paths == ["eng/auth-service", "eng/rate-limits"]
+
+    src = repo.create_source(
+        source_type="url",
+        title="Arch Notes",
+        canonical_url="https://example.com/arch",
+        ingested_by="alice",
+    )
+    commit_res, affected = repo.commit_ingestion(
+        CommitRequest(
+            primary_source_uuid=src.uuid,
+            new_titles=[TitleCreate(folder_path="eng", name="Rate Limits")],
+            entries=[
+                CommitEntryPayload(
+                    title_ref="eng/payments",
+                    heading_path=["Security"],
+                    content_md="**Token check**\n\nValidates JWT tokens and applies tenant quotas.",
+                    source_uuid=src.uuid,
+                    linked_title_refs=["eng/auth-service", "eng/rate-limits"],
+                ),
+                CommitEntryPayload(
+                    title_ref="eng/rate-limits",
+                    heading_path=["Quotas"],
+                    content_md="**Default cap**\n\n100 req/s.",
+                    source_uuid=src.uuid,
+                ),
+            ],
+        ),
+        ingested_by="alice",
+    )
+    sync.sync_titles(repo, affected)
+    pay_rec = commit_res.created_records[0]
+    assert [lt.full_path for lt in pay_rec.linked_titles] == ["eng/auth-service", "eng/rate-limits"]
+
+    # Exported .md includes clickable links and target Title exposes backlinks
+    pay_md = (tmp_path / "kb" / "eng" / "payments.md").read_text(encoding="utf-8")
+    assert "[Auth Service](/kb/eng/auth-service)" in pay_md
+    assert "[Rate Limits](/kb/eng/rate-limits)" in pay_md
+    auth_detail = repo.get_title_by_ref(t_auth.id)
+    assert len(auth_detail.backlinks) == 1
+    assert auth_detail.backlinks[0].record_uuid == pay_rec.uuid
+    assert auth_detail.backlinks[0].source_title_full_path == "eng/payments"
+
+    # 3. Archive target title -> hidden from active view & .md, visible in include_inactive=True,
+    # preserved when editing with preserve_archived_links=True, and restored automatically
+    t_limits = repo.get_title_by_ref("eng/rate-limits")
+    archived_auth, old_rel = repo.update_title(t_auth.id, TitleUpdate(status="archived"))
+    sync.apply_title_update(archived_auth, old_relpath=old_rel, repo=repo)
+
+    pay_active = repo.get_title_by_ref(t_pay.id, include_inactive=False)
+    assert [lt.full_path for lt in pay_active.headings[0].records[0].linked_titles] == [
+        "eng/rate-limits"
+    ]
+    pay_all = repo.get_title_by_ref(t_pay.id, include_inactive=True)
+    assert [
+        (lt.full_path, lt.status) for lt in pay_all.headings[0].records[0].linked_titles
+    ] == [("eng/auth-service", "archived"), ("eng/rate-limits", "active")]
+    pay_md_arch = (tmp_path / "kb" / "eng" / "payments.md").read_text(encoding="utf-8")
+    assert "auth-service" not in pay_md_arch
+    assert "[Rate Limits](/kb/eng/rate-limits)" in pay_md_arch
+
+    # Editing in active_only mode preserves the hidden archived link,
+    # and default include_archived_links=False omits archived links from the returned RecordWithTitle
+    upd_pay, eff = repo.update_record(
+        pay_rec.uuid,
+        RecordUpdate(
+            content_md="**Token check**\n\nValidates JWT tokens cleanly.",
+            linked_title_ids=[t_limits.id],
+        ),
+        actor="alice",
+        preserve_archived_links=True,
+    )
+    assert [lt.full_path for lt in upd_pay.linked_titles] == ["eng/rate-limits"]
+    sync.sync_titles(repo, eff)
+
+    # Restore Auth Service -> link automatically returns
+    restored_auth, old_rel2 = repo.update_title(t_auth.id, TitleUpdate(status="active"))
+    sync.apply_title_update(restored_auth, old_relpath=old_rel2, repo=repo)
+    pay_md_restored = (tmp_path / "kb" / "eng" / "payments.md").read_text(encoding="utf-8")
+    assert "[Auth Service](/kb/eng/auth-service)" in pay_md_restored
+
+    # 4. Rename target title -> link path & name update automatically in referencing .md
+    renamed_auth, old_rel3 = repo.update_title(
+        t_auth.id, TitleUpdate(name="Identity Service", slug="identity-service")
+    )
+    sync.apply_title_update(renamed_auth, old_relpath=old_rel3, repo=repo)
+    pay_md_renamed = (tmp_path / "kb" / "eng" / "payments.md").read_text(encoding="utf-8")
+    assert "[Identity Service](/kb/eng/identity-service)" in pay_md_renamed
+
+    # 5. Reject blank link ref, archived title, or self-link on update_record
+    with pytest.raises(ValidationError, match="cannot be blank"):
+        repo.update_record(pay_rec.uuid, RecordUpdate(linked_title_ids=["   "]), actor="alice")
+    with pytest.raises(ValidationError, match="archived"):
+        repo.update_record(pay_rec.uuid, RecordUpdate(linked_title_ids=[t_old.id]), actor="alice")
+    with pytest.raises(ValidationError, match="own Title"):
+        repo.update_record(pay_rec.uuid, RecordUpdate(linked_title_ids=[t_pay.id]), actor="alice")
+
+    # 6. Delete target title -> cascades record_links and re-syncs referencing .md cleanly
+    ref_ids = repo.list_referencing_title_ids([t_limits.id])
+    del_rel = repo.delete_title(t_limits.id)
+    sync.delete_title_file(del_rel)
+    sync.sync_titles(repo, ref_ids)
+    pay_md_after_del = (tmp_path / "kb" / "eng" / "payments.md").read_text(encoding="utf-8")
+    assert "rate-limits" not in pay_md_after_del
+    assert "[Identity Service](/kb/eng/identity-service)" in pay_md_after_del
+
+    # 7. Moving record onto a Title it linked to automatically drops the now-self link
+    moved_rec, moved_aff = repo.update_record(
+        pay_rec.uuid, RecordUpdate(title_id=t_auth.id), actor="alice"
+    )
+    sync.sync_titles(repo, moved_aff)
+    assert moved_rec.linked_titles == []
+
+    # 8. list_active_title_details skips backlinks, and trailing backslashes in linked Title names escape cleanly
+    t_slash = repo.create_title(TitleCreate(folder_path="eng", name=r"Edge Case [v1] \ "))
+    slash_name_fix = repo.create_title(
+        TitleCreate(folder_path="eng", name=r"TrailingSlash\\", slug="trailing-slash")
+    )
+    _, slash_eff = repo.update_record(
+        pay_rec.uuid,
+        RecordUpdate(title_id=t_pay.id, linked_title_ids=[slash_name_fix.id, t_slash.id]),
+        actor="alice",
+    )
+    sync.sync_titles(repo, slash_eff)
+    pay_md_slash = (tmp_path / "kb" / "eng" / "payments.md").read_text(encoding="utf-8")
+    assert r"[TrailingSlash\\\\](/kb/eng/trailing-slash)" in pay_md_slash
+    assert r"[Edge Case \[v1\] \\](/kb/eng/edge-case-v1)" in pay_md_slash
+    assert all(td.backlinks == [] for td in repo.list_active_title_details())
