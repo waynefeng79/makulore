@@ -64,6 +64,11 @@ Each engineer installs `makulore` on `PATH`, points it at the localhost or team 
    makulore mcp install
    ```
    Safely merges the `makulore` stdio entry (without overwriting sibling servers) into Antigravity, Copilot, Claude Code, Cursor, and Codex by default (plus VS Code via `--agent vscode`, `--scope global|project`, `--command`, `--force`, and `makulore mcp uninstall`). Bare `makulore mcp` starts the stdio server.
+5. **Export as an Open Knowledge Format (OKF) bundle**:
+   ```bash
+   makulore export okf --output wiki-okf.zip
+   ```
+   Exports active pages into an OKF `0.3` Markdown + YAML frontmatter `.zip` archive (`type` set to the top folder below root, `tags` set to the folder path segments, portable relative links, and `index.md` directory maps). Supports `--folder` scoping and `--include-archived`.
 
 ## Documentation
 

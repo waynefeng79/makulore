@@ -23,6 +23,7 @@ from rich.table import Table
 from makulore.client.api_client import MakuloreClient
 from makulore.client.chunker import DEFAULT_MAX_CHUNK_CHARS, read_staged_chunks
 from makulore.client.decision_model import prepare_and_maybe_retrieve_ask
+from makulore.client.okf_export import export_okf_from_client
 from makulore.client.skill_install import install_skill, resolve_skill_names
 from makulore.config import ClientConfig, DecisionProvider, ServerConfig, find_skill_path
 from makulore.models import (
@@ -52,6 +53,7 @@ account_app = typer.Typer(help="Manage your own profile, password, and API token
 users_app = typer.Typer(help="Manage users and API tokens (admin).", no_args_is_help=True)
 skill_app = typer.Typer(help="Locate, print, or install bundled coding-agent SKILL.md files.", no_args_is_help=True)
 mcp_app = typer.Typer(help="Run the Makulore MCP stdio server or install/uninstall coding-agent MCP configs.")
+export_app = typer.Typer(help="Export knowledge base content into portable formats.", no_args_is_help=True)
 
 app.add_typer(config_app, name="config")
 app.add_typer(folders_app, name="folders")
@@ -64,6 +66,7 @@ app.add_typer(account_app, name="account")
 app.add_typer(users_app, name="users")
 app.add_typer(skill_app, name="skill")
 app.add_typer(mcp_app, name="mcp")
+app.add_typer(export_app, name="export")
 
 console = Console()
 
@@ -1482,3 +1485,54 @@ def lint_cmd(
             msg_text += f"\n[dim]{rich_escape(iss.suggestion)}[/dim]"
         table.add_row(sev_label, rich_escape(iss.code), rich_escape(target_lbl), msg_text)
     console.print(table)
+
+
+@export_app.command("okf")
+def export_okf_cmd(
+    output: Path = typer.Option(
+        Path("wiki-okf.zip"),
+        "--output",
+        "-o",
+        help="Destination OKF .zip archive path",
+    ),
+    folder: str | None = typer.Option(
+        None, "--folder", "-f", help="Limit export to a folder subtree"
+    ),
+    bundle_title: str | None = typer.Option(
+        None, "--title", help="Override root index.md bundle title"
+    ),
+    include_archived: bool = typer.Option(
+        False, "--include-archived", help="Include archived Titles in the export"
+    ),
+    base_url: str | None = typer.Option(
+        None,
+        "--base-url",
+        help="Override server base URL used for OKF resource/source links (defaults to configured server URL)",
+    ),
+    json_out: bool = typer.Option(False, "--json", help="Emit compact JSON summary"),
+) -> None:
+    """Export the KB as an Open Knowledge Format (OKF) Markdown + YAML frontmatter .zip bundle."""
+    with _api_client() as client:
+        result = export_okf_from_client(
+            client,
+            output,
+            folder_path=folder,
+            bundle_title=bundle_title,
+            include_archived=include_archived,
+            base_url=base_url,
+        )
+    if json_out:
+        console.print_json(result.model_dump_json())
+        return
+    scope_line = (
+        f"[bold]Scope:[/bold] {rich_escape(result.scoped_folder)}\n"
+        if result.scoped_folder
+        else ""
+    )
+    summary = (
+        f"[bold]Output:[/bold] {rich_escape(result.output_path)}\n"
+        f"{scope_line}"
+        f"[bold]Exported:[/bold] {result.titles_exported} title(s), "
+        f"{result.folders_indexed} index file(s), {result.files_written} total file(s)"
+    )
+    console.print(Panel.fit(summary, title="Makulore OKF Export"))

@@ -2529,3 +2529,192 @@ def test_cli_and_mcp_lint_kb_and_update_record_fix_flow(tmp_path: Path, monkeypa
     assert len(mcp_info["issues"]) >= 1
     assert all(iss["severity"] == "info" for iss in mcp_info["issues"])
     api_client.close()
+
+
+def test_cli_export_okf_zip_structure_frontmatter_and_links(tmp_path: Path, monkeypatch) -> None:
+    """Exercise `makulore export okf` ZIP structure, frontmatter type/tags, reserved names, relative links, and folder scoping."""
+    import zipfile
+    from contextlib import contextmanager
+
+    from makulore.models import CommitEntryPayload, CommitRequest, FolderUpsert, SourceUrlCreate
+
+    _app, api_client = _make_test_client(tmp_path)
+    api_client.upsert_folder(FolderUpsert(path="a", description="Top A folder"))
+    api_client.upsert_folder(FolderUpsert(path="a/b", description="Nested B folder"))
+    api_client.upsert_folder(FolderUpsert(path="a/b/c", description="Leaf C folder"))
+    api_client.upsert_folder(FolderUpsert(path="ops", description="Operations"))
+
+    t_nested = api_client.create_title(
+        TitleCreate(
+            folder_path="a/b/c",
+            name="Deep Service",
+            description="Service living under a/b/c",
+        )
+    )
+    t_reserved = api_client.create_title(
+        TitleCreate(
+            folder_path="a/b",
+            name="Index",
+            description="Reserved slug collision check",
+        )
+    )
+    t_ops = api_client.create_title(
+        TitleCreate(
+            folder_path="ops",
+            name="Runbooks",
+            description="Ops playbooks",
+        )
+    )
+    t_root = api_client.create_title(
+        TitleCreate(
+            folder_path="",
+            name="Overview",
+            description="Root overview",
+        )
+    )
+
+    src_url = api_client.register_url_source(
+        SourceUrlCreate(canonical_url="https://example.com/spec", title="Spec URL")
+    )
+    local_doc = tmp_path / "design.pdf"
+    local_doc.write_bytes(b"%PDF-1.4\n%fake\n")
+    src_file = api_client.upload_source(
+        local_doc,
+        title="Design Spec PDF",
+        parsed_markdown="# Design Spec\n\nDetails.",
+    )
+    api_client.commit_ingestion(
+        CommitRequest(
+            primary_source_uuid=src_url.uuid,
+            entries=[
+                CommitEntryPayload(
+                    title_ref=t_nested.id,
+                    heading_path=["Deploy"],
+                    content_md="**Rollout**\n\nDeploy step for deep service.",
+                    source_uuid=src_url.uuid,
+                    linked_title_refs=[t_ops.id, t_reserved.id],
+                ),
+                CommitEntryPayload(
+                    title_ref=t_nested.id,
+                    heading_path=["Deploy"],
+                    content_md="**Architecture PDF**\n\nUploaded specification.",
+                    locator="Page 2",
+                    source_uuid=src_file.uuid,
+                ),
+                CommitEntryPayload(
+                    title_ref=t_ops.id,
+                    heading_path=["Alerts"],
+                    content_md="**Alerting**\n\nPage on-call engineer.",
+                    source_uuid=src_url.uuid,
+                ),
+                CommitEntryPayload(
+                    title_ref=t_reserved.id,
+                    heading_path=["Links"],
+                    content_md="**Directory**\n\nIndex guidance.",
+                    source_uuid=src_url.uuid,
+                ),
+                CommitEntryPayload(
+                    title_ref=t_root.id,
+                    heading_path=["Intro"],
+                    content_md="**Welcome**\n\nKB entrypoint.",
+                    source_uuid=src_url.uuid,
+                ),
+            ],
+        )
+    )
+
+    @contextmanager
+    def _fake_client():
+        yield api_client
+
+    monkeypatch.setattr(cli_mod, "_api_client", _fake_client)
+    runner = CliRunner()
+
+    out_zip = tmp_path / "wiki-okf.zip"
+    res = runner.invoke(cli_mod.app, ["export", "okf", "--output", str(out_zip), "--json"])
+    assert res.exit_code == 0, res.output
+    payload = json.loads(res.output)
+    assert payload["titles_exported"] == 4
+    assert payload["scoped_folder"] is None
+    assert out_zip.is_file()
+
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        names = set(zf.namelist())
+        expected_indexes = {
+            "index.md",
+            "a/index.md",
+            "a/b/index.md",
+            "a/b/c/index.md",
+            "ops/index.md",
+        }
+        assert expected_indexes <= names
+        assert "a/b/c/deep-service.md" in names
+        assert "a/b/index-page.md" in names
+        assert "ops/runbooks.md" in names
+        assert "overview.md" in names
+
+        root_index = zf.read("index.md").decode("utf-8")
+        assert root_index.startswith("---\nokf_version: \"0.3\"\n")
+        assert "(a/b/c/index.md)" in root_index
+        assert "(a/b/c/deep-service.md)" in root_index
+
+        for sub_idx in ("a/index.md", "a/b/index.md", "a/b/c/index.md", "ops/index.md"):
+            content = zf.read(sub_idx).decode("utf-8")
+            assert not content.startswith("---")
+            assert "[Parent Index](../index.md)" in content
+        assert "[Index](index-page.md)" in zf.read("a/b/index.md").decode("utf-8")
+
+        deep_md = zf.read("a/b/c/deep-service.md").decode("utf-8")
+        assert "type: a\n" in deep_md
+        assert 'resource: "http://testserver/kb/a/b/c/deep-service"\n' in deep_md
+        assert "tags: [a, b, c]\n" in deep_md
+        assert "status: stable\n" in deep_md
+        assert 'url: "https://example.com/spec"\n' in deep_md
+        assert 'filename: design.pdf\n' in deep_md
+        assert f'url: "http://testserver/sources/{src_file.uuid}"\n' in deep_md
+        assert "[Spec URL](https://example.com/spec)" in deep_md
+        assert f"[Design Spec PDF](http://testserver/sources/{src_file.uuid}) (Page 2)" in deep_md
+        assert "[Runbooks](../../../ops/runbooks.md)" in deep_md
+        assert "[Index](../index-page.md)" in deep_md
+        assert "(/kb/" not in deep_md
+        assert "(/sources/" not in deep_md
+
+        root_md = zf.read("overview.md").decode("utf-8")
+        assert "type: concept\n" in root_md
+        assert "tags: []\n" in root_md
+
+        ops_md = zf.read("ops/runbooks.md").decode("utf-8")
+        assert "## Referenced By" not in ops_md
+        assert "deep-service.md" not in ops_md
+
+    # Scoped export (`--folder a/b`) with --base-url override
+    scoped_zip = tmp_path / "scoped-okf.zip"
+    scoped_res = runner.invoke(
+        cli_mod.app,
+        [
+            "export",
+            "okf",
+            "--output",
+            str(scoped_zip),
+            "--folder",
+            "a/b",
+            "--base-url",
+            "https://kb.example.com/",
+        ],
+    )
+    assert scoped_res.exit_code == 0, scoped_res.output
+    assert "Makulore OKF Export" in scoped_res.output
+    with zipfile.ZipFile(scoped_zip, "r") as zf:
+        scoped_names = set(zf.namelist())
+        assert "ops/runbooks.md" not in scoped_names
+        assert "overview.md" not in scoped_names
+        assert "a/b/c/deep-service.md" in scoped_names
+        assert "a/b/index-page.md" in scoped_names
+        scoped_deep = zf.read("a/b/c/deep-service.md").decode("utf-8")
+        assert 'resource: "https://kb.example.com/kb/a/b/c/deep-service"\n' in scoped_deep
+        assert f'url: "https://kb.example.com/sources/{src_file.uuid}"\n' in scoped_deep
+        assert 'url: "https://example.com/spec"\n' in scoped_deep
+        assert "ops/runbooks.md" not in scoped_deep
+        assert "[Index](../index-page.md)" in scoped_deep
+
+    api_client.close()
