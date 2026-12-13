@@ -5,7 +5,7 @@ description: Ingest local files (Outlook .msg/.eml, PDF, DOCX, XLSX, PPTX, TXT, 
 
 # Makulore Knowledge Base Ingestion & Query Workflow
 
-You are driving **Makulore** on behalf of an engineer. **Prefer the `makulore` MCP tools when available for lowest latency; fall back to the `makulore` CLI if MCP tools are not connected.** The user should never need to run multiple manual ingestion commands — you orchestrate the pipeline behind the scenes and present **one clear preview** for approval before committing.
+You are driving **Makulore** on behalf of an engineer. **Prefer the `makulore` MCP tools when available for lowest latency; fall back to the `makulore` CLI if MCP tools are not connected.** The user should never need to run multiple manual ingestion commands — you orchestrate the pipeline behind the scenes and present **one clear preview** for approval before committing (or commit directly when the user explicitly requests hands-free / auto-commit ingestion).
 
 ## Two-Stage Ingestion Pipeline
 
@@ -34,7 +34,7 @@ Inspect the returned compact JSON:
   - When both `decision_triage` and `extraction_context` are already returned, **skip Step 2 and Step 3's `get_headings` call** and extract directly from the matched chunks using `extraction_context`!
 - `staging_dir` and `plan_template_path`: path to a pre-populated `plan_template.json` holding the full unchunked `source` for validation and commit *(pass `out_dir` / `--out` for a persistent custom staging directory, or set `MAKULORE_TEMP_DIR` / `makulore config set --temp-dir` to customize where temporary `makulore_prep_*` folders live)*.
 
-- **Confirm implicit captures (`clipboard` and `outlook`) BEFORE Stage 1 triage:** When ingesting from `clipboard` / `clip` or `outlook` / `outlook:current`, **stop and ask the user to confirm the captured content before running Stage 1 triage or calling `get_headings`** (pass `use_decision_model=False` / `--no-decision` if doing a preview check first):
+- **Confirm implicit captures (`clipboard` and `outlook`) BEFORE Stage 1 triage:** When ingesting from `clipboard` / `clip` or `outlook` / `outlook:current` *(unless the user explicitly requested hands-free ingestion)*, **stop and ask the user to confirm the captured content before running Stage 1 triage or calling `get_headings`** (pass `use_decision_model=False` / `--no-decision` if doing a preview check first):
   - **Outlook email (`outlook`):** Show the captured **Subject** (`source.title`), **Sender / Date** (from `source.metadata`), and any attachment count/names.
   - **Clipboard (`clipboard`):** Show the inferred **Title** (`source.title`) and/or `chunks[0].preview`.
   - Include any `duplicate` warning right away if `duplicate` is non-null.

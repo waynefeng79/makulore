@@ -1,11 +1,11 @@
 ---
 name: makulore-lint
-description: Audit and maintain the health of the Makulore knowledge base using deterministic Tier 1 checks (`lint_kb` / `makulore lint`) plus targeted LLM semantic inspection for contradictions, duplicates, missing wiki links, taxonomy cleanup, and Q&A knowledge gaps, applying fixes only after human confirmation.
+description: Audit and maintain the health of the Makulore knowledge base using deterministic Tier 1 checks (`lint_kb` / `makulore lint`) plus targeted LLM semantic inspection for contradictions, duplicates, missing wiki links, taxonomy cleanup, and Q&A knowledge gaps, applying fixes after human confirmation (or automatically when the user explicitly requests hands-free auto-apply).
 ---
 
 # Makulore Knowledge Base Lint & Curation Workflow
 
-You are auditing and improving the **Makulore** knowledge base on behalf of an engineer (`author` or `admin`). **Prefer the `makulore` MCP tools when available; fall back to the `makulore` CLI if MCP tools are not connected.** **Never mutate KB Titles, Records, or Links silently** — always present a numbered fix plan and apply changes only after human confirmation.
+You are auditing and improving the **Makulore** knowledge base on behalf of an engineer (`author` or `admin`). **Prefer the `makulore` MCP tools when available; fall back to the `makulore` CLI if MCP tools are not connected.** **Never mutate KB Titles, Records, or Links silently** — present a numbered fix plan and apply changes after human confirmation (or apply automatically and report the exact changes when the user explicitly requests hands-free auto-apply).
 
 ## Two-Tier Lint Pipeline
 
@@ -39,7 +39,7 @@ Present a clear grouped summary to the user:
 3. Ask the user to approve all or specific numbers (e.g. `apply 1, 2` or edits).
 
 ### Step 4: Apply Approved Fixes
-Execute **only** the approved fixes:
+Execute **only** the approved fixes (or the validated fix plan if the user explicitly requested hands-free auto-apply):
 - Record edits, supersedes, archives, heading moves, and `linked_title_ids` updates: MCP `update_record(record_uuid=..., ...)` or CLI `makulore records update "<record_uuid>" [--content ...] [--heading <seg>] [--status active|superseded|archived] [--superseded-by <uuid>] [--link <title_ref> | --clear-links] --json` *(remember `linked_title_ids` / `--link` replaces **all** links on that record, including archived links; inspect `get_titles(..., include_inactive=True)` first before modifying links)*.
 - Title descriptions / prompts / metadata (`admin` only): MCP `update_title(title_id=..., ...)` or CLI `makulore titles update "<title_ref>" [--description ...] [--system-prompt ...] --json`
 - Re-run `lint_kb(...)` on the affected scope afterward to confirm the targeted issues are resolved.
