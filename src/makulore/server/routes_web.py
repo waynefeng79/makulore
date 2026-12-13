@@ -661,6 +661,9 @@ def source_viewer_page(
             "is_pdf": src.source_type == "file"
             and bool(src.stored_relpath)
             and raw_mime == "application/pdf",
+            "is_image": src.source_type == "file"
+            and bool(src.stored_relpath)
+            and raw_mime in {"image/png", "image/jpeg", "image/webp", "image/gif"},
         },
     )
     return templates.TemplateResponse(request, "source_view.html", ctx)

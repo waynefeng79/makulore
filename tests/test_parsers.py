@@ -551,3 +551,104 @@ def test_parser_security_ssrf_redirects_zip_bomb_corrupt_and_html(
     assert "data:image" not in md_out
     assert "First card." in md_out
     assert "Second card." in md_out
+
+
+def test_parse_standalone_image_clipboard_and_embedded_figures(tmp_path: Path, monkeypatch) -> None:
+    """Verify standalone image parsing, clipboard screenshot capture, and PDF/DOCX/PPTX figure extraction."""
+    import io
+
+    import pytest
+    from PIL import Image, ImageGrab
+    from pptx.util import Inches
+
+    from makulore.parsers.clipboard import read_clipboard_image
+
+    def _make_png(path: Path, w: int, h: int, color: tuple[int, int, int]) -> Path:
+        img = Image.new("RGB", (w, h), color=color)
+        img.save(path, format="PNG")
+        return path
+
+    # 1. Standalone image with oversized preview downscale & escaped bracket alt text
+    big_png = _make_png(tmp_path / "arch_[v2].png", 2600, 1200, (12, 85, 160))
+    staging = tmp_path / "staging_raw"
+    raw_doc = parse_local_file(big_png, staging_dir=staging)
+    assert raw_doc.mime_type == "image/png"
+    assert raw_doc.metadata["media_type"] == "image"
+    assert raw_doc.metadata["width"] == 2600
+    assert raw_doc.metadata["height"] == 1200
+    assert r"![arch_\[v2\]](asset://primary)" in raw_doc.parsed_markdown
+    preview_p = Path(raw_doc.metadata["inspect_path"])
+    assert preview_p.exists() and preview_p != big_png.resolve()
+    with Image.open(preview_p) as pv:
+        assert max(pv.size) <= 2048
+
+    # Reject disguised non-image and unsupported SVG
+    fake_png = tmp_path / "fake.png"
+    fake_png.write_bytes(b"not a real png payload")
+    with pytest.raises(ValueError, match="Invalid or unsafe image"):
+        parse_local_file(fake_png)
+
+    svg_file = tmp_path / "vector.svg"
+    svg_file.write_text("<svg xmlns='http://www.w3.org/2000/svg'/>", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unsupported file extension"):
+        parse_local_file(svg_file)
+
+    # 2. Clipboard image capture
+    clip_img = Image.new("RGB", (240, 180), color=(90, 40, 200))
+    monkeypatch.setattr(ImageGrab, "grabclipboard", lambda: clip_img)
+    clip_dest = read_clipboard_image(tmp_path / "clip_stage")
+    assert clip_dest is not None and clip_dest.exists() and clip_dest.name == "clipboard-image.png"
+
+    # 3. Embedded PPTX figure extraction (skips <150px icon, dedups repeated logo, stages unique chart)
+    tiny_icon = _make_png(tmp_path / "tiny.png", 64, 64, (200, 200, 200))
+    logo_img = _make_png(tmp_path / "logo.png", 220, 180, (10, 140, 80))
+    chart_img = _make_png(tmp_path / "chart.png", 320, 200, (220, 90, 30))
+
+    prs = Presentation()
+    s1 = prs.slides.add_slide(prs.slide_layouts[5])
+    s1.shapes.title.text = "Overview"
+    s1.shapes.add_picture(str(tiny_icon), Inches(1), Inches(1), width=Inches(1))
+    s1.shapes.add_picture(str(logo_img), Inches(1), Inches(2), width=Inches(2))
+    s1.shapes.add_picture(str(chart_img), Inches(4), Inches(2), width=Inches(2))
+    s2 = prs.slides.add_slide(prs.slide_layouts[5])
+    s2.shapes.title.text = "Followup"
+    s2.shapes.add_picture(str(logo_img), Inches(1), Inches(2), width=Inches(2))
+    pptx_p = tmp_path / "deck.pptx"
+    prs.save(str(pptx_p))
+
+    pptx_doc = parse_local_file(pptx_p, staging_dir=tmp_path / "stage_pptx")
+    assert pptx_doc.metadata["extracted_image_count"] == 2
+    assert len(pptx_doc.attachments) == 2
+    assert "![Slide 1 Image 1](asset://img-1)" in pptx_doc.parsed_markdown
+    assert "![Slide 1 Image 2](asset://img-2)" in pptx_doc.parsed_markdown
+    assert pptx_doc.parsed_markdown.count("asset://img-") == 2
+
+    # 4. Embedded DOCX figure extraction (including image-only paragraph)
+    doc = Document()
+    doc.add_heading("System Design", level=1)
+    img_para = doc.add_paragraph()
+    img_para.add_run().add_picture(str(chart_img))
+    docx_p = tmp_path / "design.docx"
+    doc.save(str(docx_p))
+
+    docx_doc = parse_local_file(docx_p, staging_dir=tmp_path / "stage_docx")
+    assert len(docx_doc.attachments) == 1
+    assert "![Figure 1](asset://img-1)" in docx_doc.parsed_markdown
+    assert Path(docx_doc.attachments[0].local_path).is_file()
+
+    # 5. Embedded PDF figure extraction
+    pdf = FPDF()
+    pdf.add_page()
+    pdf.set_font("Helvetica", size=12)
+    pdf.cell(text="Network Topology")
+    buf = io.BytesIO()
+    Image.new("RGB", (240, 180), color=(40, 120, 210)).save(buf, format="PNG")
+    buf.seek(0)
+    pdf.image(buf, x=15, y=30, w=60)
+    pdf_p = tmp_path / "topo.pdf"
+    pdf.output(str(pdf_p))
+
+    pdf_doc = parse_local_file(pdf_p, staging_dir=tmp_path / "stage_pdf")
+    assert len(pdf_doc.attachments) == 1
+    assert "![Page 1 Figure 1](asset://img-1)" in pdf_doc.parsed_markdown
+    assert pdf_doc.attachments[0].metadata["locator"] == "Page 1 / Figure 1"

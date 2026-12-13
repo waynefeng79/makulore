@@ -2379,3 +2379,110 @@ def test_batch_c_fts_isolation_version_migration_sync_and_perf(tmp_path: Path) -
     sync.delete_title_file(relpath)
     sync.sync_titles(repo2, ref_ids)
     assert "Token Store" not in disk_path.read_text(encoding="utf-8")
+
+
+def test_inline_markdown_image_sanitization_and_asset_validation(tmp_path: Path) -> None:
+    """Verify only /sources/<uuid>/raw renders as <img> and validate_plan rejects bad asset:// refs."""
+    valid_html = render_markdown_to_html(
+        "![Architecture Diagram](/sources/12345678-1234-1234-1234-123456789abc/raw)"
+    )
+    assert '<a class="wiki-image-link" href="/sources/12345678-1234-1234-1234-123456789abc/raw"' in valid_html
+    assert '<img class="wiki-inline-image" src="/sources/12345678-1234-1234-1234-123456789abc/raw"' in valid_html
+
+    for unsafe_md in (
+        "![External](https://evil.example.com/tracker.png)",
+        "![DataURI](data:image/png;base64,AAAA)",
+        "![Traversal](/sources/../secrets/raw)",
+        "![Unresolved](asset://img-1)",
+    ):
+        unsafe_html = render_markdown_to_html(unsafe_md)
+        assert "<img" not in unsafe_html
+        assert "[Image:" in unsafe_html
+
+    repo, _ = _setup_repo(tmp_path)
+    t_eng = repo.create_title(TitleCreate(folder_path="eng", name="Media"))
+    plan_bad = IngestionPlan(
+        source=IngestionSourceSpec(
+            source_type="file",
+            title="Deck",
+            local_path=str(tmp_path / "deck.pptx"),
+            original_filename="deck.pptx",
+            parsed_markdown="Slide content",
+        ),
+        entries=[
+            IngestionPlanEntry(
+                title_ref=t_eng.id,
+                heading_path=["Diagrams"],
+                content_md="Summary\n\n![Missing](asset://img-99)",
+            )
+        ],
+    )
+    rep_bad = repo.validate_plan(plan_bad)
+    assert rep_bad.valid is False
+    assert any("img-99" in err for err in rep_bad.errors)
+
+    plan_ok = IngestionPlan(
+        source=IngestionSourceSpec(
+            source_type="file",
+            title="Snap",
+            local_path=str(tmp_path / "snap.png"),
+            original_filename="snap.png",
+            parsed_markdown="![Snap](asset://primary)",
+        ),
+        entries=[
+            IngestionPlanEntry(
+                title_ref=t_eng.id,
+                heading_path=["Diagrams"],
+                content_md=(
+                    "Summary mentioning `asset://literal-uri`.\n\n"
+                    "```yaml\nuri: asset://code-only\nimg: ![x](asset://code-img)\n```\n\n"
+                    "![Snap](asset://primary)"
+                ),
+            )
+        ],
+    )
+    rep_ok = repo.validate_plan(plan_ok)
+    assert rep_ok.valid is True
+
+    # Embedded child image referenced only via /sources/<uuid>/raw in content_md is NOT an orphan_source
+    parent_src = repo.create_source(
+        source_type="file",
+        title="Deck.pptx",
+        original_filename="deck.pptx",
+        stored_relpath="p/deck.pptx",
+        sha256="p" * 64,
+        mime_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        size_bytes=100,
+        parsed_markdown="Slide 1",
+        ingested_by="alice",
+    )
+    child_img = repo.create_source(
+        source_type="file",
+        title="img-1.png",
+        original_filename="img-1.png",
+        stored_relpath="c/img-1.png",
+        sha256="c" * 64,
+        mime_type="image/png",
+        size_bytes=100,
+        parent_source_uuid=parent_src.uuid,
+        parsed_markdown="",
+        ingested_by="alice",
+    )
+    repo.commit_ingestion(
+        CommitRequest(
+            primary_source_uuid=parent_src.uuid,
+            entries=[
+                CommitEntryPayload(
+                    title_ref=t_eng.id,
+                    heading_path=["Diagrams"],
+                    content_md=f"**Slide Diagram**\n\n![Fig](/sources/{child_img.uuid}/raw)",
+                    source_uuid=parent_src.uuid,
+                )
+            ],
+        ),
+        ingested_by="alice",
+    )
+    orphan_report = repo.lint_kb(checks=["orphan_source"])
+    flagged_src_ids = {iss.source_uuid for iss in orphan_report.issues}
+    assert child_img.uuid not in flagged_src_ids
+    assert parent_src.uuid not in flagged_src_ids

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import posixpath
 import re
+import tempfile
 import zipfile
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
@@ -21,11 +22,14 @@ from makulore.models import (
     TitleCatalogItem,
     TitleDetail,
 )
+from makulore.parsers.media import IMAGE_EXT_BY_MIME, SUPPORTED_IMAGE_EXTENSIONS
 from makulore.utils import (
     atomic_temp_path,
     close_unclosed_fences,
     escape_md_link_label,
     escape_md_url,
+    extract_local_image_uuids,
+    rewrite_local_image_md,
 )
 
 if TYPE_CHECKING:
@@ -221,11 +225,23 @@ def _render_okf_record_block(
     current_relpath: str,
     export_paths: Mapping[str, str],
     base_url: str | None = None,
+    asset_paths: Mapping[str, str] | None = None,
 ) -> list[str]:
     short_id = rec.uuid[:8]
     date_part = rec.created_at[:10] if rec.created_at else ""
     source_ref = _format_portable_source(rec, base_url=base_url)
-    safe_body = close_unclosed_fences(rec.content_md.strip())
+
+    def _rewrite_okf_image(alt: str, uid: str) -> str:
+        if asset_paths and uid in asset_paths:
+            rel_img = _relative_posix_path(current_relpath, asset_paths[uid])
+            return f"![{alt}]({escape_md_url(rel_img)})"
+        if base_url:
+            return f"![{alt}]({escape_md_url(f'{base_url}/sources/{uid}/raw')})"
+        return f"![{alt}](/sources/{uid}/raw)"
+
+    safe_body = rewrite_local_image_md(
+        close_unclosed_fences(rec.content_md.strip()), _rewrite_okf_image
+    )
     meta_line = (
         f"> Source: {source_ref} | Record `{short_id}` | By `{rec.ingested_by}` on {date_part}"
     )
@@ -252,6 +268,7 @@ def _render_okf_heading_tree(
     current_relpath: str,
     export_paths: Mapping[str, str],
     base_url: str | None = None,
+    asset_paths: Mapping[str, str] | None = None,
 ) -> list[str]:
     lines: list[str] = []
     for node in nodes:
@@ -262,6 +279,7 @@ def _render_okf_heading_tree(
                 current_relpath=current_relpath,
                 export_paths=export_paths,
                 base_url=base_url,
+                asset_paths=asset_paths,
             )
             if node.children
             else []
@@ -278,6 +296,7 @@ def _render_okf_heading_tree(
                     current_relpath=current_relpath,
                     export_paths=export_paths,
                     base_url=base_url,
+                    asset_paths=asset_paths,
                 )
             )
         lines.extend(child_lines)
@@ -291,6 +310,7 @@ def render_okf_title_markdown(
     export_paths: Mapping[str, str],
     exported_at: str,
     base_url: str | None = None,
+    asset_paths: Mapping[str, str] | None = None,
 ) -> str:
     """Render a TitleDetail into an OKF-compliant concept Markdown file."""
     okf_type = title_okf_type(title.folder_path)
@@ -348,6 +368,7 @@ def render_okf_title_markdown(
             current_relpath=current_relpath,
             export_paths=export_paths,
             base_url=base_url,
+            asset_paths=asset_paths,
         )
         if title.headings
         else []
@@ -488,6 +509,7 @@ def build_okf_bundle_files(
     bundle_description: str | None = None,
     exported_at: str | None = None,
     base_url: str | None = None,
+    asset_paths: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """Build a mapping of `bundle_relpath -> utf8_markdown` for an OKF v0.3 bundle."""
     ts = exported_at or _utc_now_iso()
@@ -511,6 +533,7 @@ def build_okf_bundle_files(
             export_paths=export_paths,
             exported_at=ts,
             base_url=base_url,
+            asset_paths=asset_paths,
         )
 
     files["index.md"] = _render_root_index(
@@ -542,14 +565,31 @@ def build_okf_bundle_files(
     return files
 
 
-def write_okf_zip(output_path: Path, files: Mapping[str, str]) -> Path:
-    """Atomically write an OKF bundle mapping to a compressed `.zip` archive."""
+def write_okf_zip(
+    output_path: Path,
+    files: Mapping[str, str],
+    *,
+    binary_files: Mapping[str, bytes] | None = None,
+) -> Path:
+    """Atomically write an OKF bundle mapping (plus optional binary assets) to a `.zip` archive."""
     resolved = Path(output_path)
     with atomic_temp_path(resolved, prefix=".okf_", suffix=".zip") as tmp_path:
         with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             for relpath in sorted(files):
                 zf.writestr(relpath, files[relpath].encode("utf-8"))
+            if binary_files:
+                for relpath in sorted(binary_files):
+                    zf.writestr(relpath, binary_files[relpath])
     return resolved
+
+
+def _collect_inline_image_uuids(titles: Sequence[TitleDetail]) -> list[str]:
+    seen: dict[str, None] = {}
+    for title in titles:
+        for rec in _iter_active_records(title.headings):
+            for uid in extract_local_image_uuids(rec.content_md):
+                seen.setdefault(uid, None)
+    return list(seen.keys())
 
 
 def export_okf_from_client(
@@ -589,6 +629,32 @@ def export_okf_from_client(
     for idx in range(0, len(ids), batch_size):
         details.extend(client.get_titles_batch(ids[idx : idx + batch_size], include_inactive=False))
 
+    asset_paths: dict[str, str] = {}
+    binary_files: dict[str, bytes] = {}
+    referenced_img_ids = _collect_inline_image_uuids(details)
+    if referenced_img_ids:
+        with tempfile.TemporaryDirectory(prefix="makulore_okf_assets_") as tmp_dir_str:
+            tmp_dir = Path(tmp_dir_str)
+            for uid in referenced_img_ids:
+                try:
+                    src = client.get_source(uid)
+                except Exception:
+                    continue
+                if src.source_type != "file":
+                    continue
+                mime = (src.mime_type or "").split(";", 1)[0].strip().lower()
+                ext = IMAGE_EXT_BY_MIME.get(mime) or Path(src.original_filename or "").suffix.lower()
+                if ext not in SUPPORTED_IMAGE_EXTENSIONS:
+                    continue
+                dst = tmp_dir / f"{uid}{ext}"
+                try:
+                    client.download_source(uid, dst)
+                except Exception:
+                    continue
+                rel_asset = f"assets/{uid}{ext}"
+                asset_paths[uid] = rel_asset
+                binary_files[rel_asset] = dst.read_bytes()
+
     effective_bundle_title = (
         bundle_title.strip()
         if bundle_title and bundle_title.strip()
@@ -605,13 +671,14 @@ def export_okf_from_client(
         bundle_title=effective_bundle_title,
         bundle_description=bundle_desc,
         base_url=effective_base_url,
+        asset_paths=asset_paths or None,
     )
-    written_path = write_okf_zip(output_path, files)
+    written_path = write_okf_zip(output_path, files, binary_files=binary_files or None)
     folders_indexed = sum(1 for k in files if k == "index.md" or k.endswith("/index.md"))
     return OkfExportResult(
         output_path=str(written_path),
         titles_exported=len(details),
         folders_indexed=folders_indexed,
-        files_written=len(files),
+        files_written=len(files) + len(binary_files),
         scoped_folder=norm_folder,
     )

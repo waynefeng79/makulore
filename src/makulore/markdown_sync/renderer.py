@@ -6,12 +6,14 @@ import html
 import re
 import threading
 from pathlib import Path
+from typing import Any
 
 from markdown_it import MarkdownIt
 
 from makulore.db.repository import MakuloreRepository, NotFoundError
 from makulore.models import HeadingNode, RecordSummary, TitleDetail
 from makulore.utils import (
+    LOCAL_SOURCE_RAW_IMAGE_RE,
     atomic_write_text,
     close_unclosed_fences,
     escape_md_link_label,
@@ -26,6 +28,29 @@ _MD_RENDERER = (
     MarkdownIt("commonmark", {"html": False, "linkify": True, "typographer": False})
     .enable(["table", "strikethrough"])
 )
+
+
+def _render_safe_image(tokens: Any, idx: int, options: Any, env: Any) -> str:
+    """Render inline images only for local `/sources/<uuid>/raw` assets; neutralize external/data URLs."""
+    token = tokens[idx]
+    src = (token.attrGet("src") or "").strip()
+    alt_text = (
+        _MD_RENDERER.renderer.renderInlineAsText(token.children, options, env)
+        if token.children
+        else (token.content or "")
+    )
+    escaped_alt = html.escape(alt_text, quote=True)
+    if LOCAL_SOURCE_RAW_IMAGE_RE.fullmatch(src):
+        escaped_src = html.escape(src, quote=True)
+        return (
+            f'<a class="wiki-image-link" href="{escaped_src}" target="_blank" '
+            f'rel="noopener noreferrer"><img class="wiki-inline-image" '
+            f'src="{escaped_src}" alt="{escaped_alt}" loading="lazy"></a>'
+        )
+    return f"[Image: {escaped_alt}]" if escaped_alt else "[Image]"
+
+
+_MD_RENDERER.renderer.rules["image"] = _render_safe_image
 
 _REC_ANCHOR_RE = re.compile(
     r"<p>&lt;a id=&quot;rec-([0-9a-fA-F-]+)&quot;&gt;&lt;/a&gt;</p>"

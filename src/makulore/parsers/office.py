@@ -13,6 +13,15 @@ from docx.oxml.text.paragraph import CT_P
 from docx.table import Table
 from docx.text.paragraph import Paragraph
 from pptx import Presentation
+from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+from makulore.models import ParsedAttachment
+from makulore.parsers.media import stage_embedded_image
+
+_R_EMBED_ATTR = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed"
+_R_ID_ATTR = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+_A_BLIP_TAG = "{http://schemas.openxmlformats.org/drawingml/2006/main}blip"
+_V_IMAGEDATA_TAG = "{urn:schemas-microsoft-com:vml}imagedata"
 
 MAX_XLSX_ROWS = 250
 MAX_XLSX_COLS = 30
@@ -93,7 +102,54 @@ def _iter_docx_elements(parent: Any, *, depth: int = 0) -> Any:
                         yield from _iter_docx_elements(sub, depth=depth + 1)
 
 
-def parse_docx_file(path: Path) -> tuple[str, dict[str, Any], str]:
+def _extract_docx_paragraph_images(
+    para_el: Any,
+    doc: Any,
+    *,
+    staging_dir: Path,
+    attachments: list[ParsedAttachment],
+    seen_sha256: set[str],
+    fig_counter: list[int],
+) -> list[str]:
+    related_parts = getattr(doc.part, "related_parts", {}) or {}
+    markers: list[str] = []
+    for node in para_el.iter():
+        rid: str | None = None
+        if node.tag == _A_BLIP_TAG:
+            rid = node.get(_R_EMBED_ATTR)
+        elif node.tag == _V_IMAGEDATA_TAG:
+            rid = node.get(_R_ID_ATTR)
+        if not rid:
+            continue
+        rel_part = related_parts.get(rid)
+        blob = getattr(rel_part, "blob", None)
+        if not isinstance(blob, (bytes, bytearray)) or not blob:
+            continue
+        next_fig = fig_counter[0] + 1
+        ref_id = f"img-{len(attachments) + 1}"
+        att = stage_embedded_image(
+            bytes(blob),
+            staging_dir=staging_dir,
+            ref_id=ref_id,
+            stem_hint=str(getattr(rel_part, "partname", f"figure_{next_fig}")),
+            locator=f"Figure {next_fig}",
+            seen_sha256=seen_sha256,
+            count_so_far=len(attachments),
+        )
+        if att is not None:
+            fig_counter[0] = next_fig
+            attachments.append(att)
+            markers.append(f"![Figure {next_fig}](asset://{att.ref_id})")
+    return markers
+
+
+def parse_docx_with_images(
+    path: Path,
+    *,
+    staging_dir: Path | None = None,
+    extract_images: bool = True,
+) -> tuple[str, dict[str, Any], str, list[ParsedAttachment]]:
+    """Parse DOCX paragraphs/tables and optionally stage meaningful embedded figures."""
     _validate_ooxml_zip(path)
     doc = Document(str(path))
     blocks: list[str] = []
@@ -101,6 +157,9 @@ def parse_docx_file(path: Path) -> tuple[str, dict[str, Any], str]:
     paragraph_count = 0
     table_count = 0
     truncated = False
+    attachments: list[ParsedAttachment] = []
+    seen_sha256: set[str] = set()
+    fig_counter = [0]
 
     for child in _iter_docx_elements(doc.element.body):
         if len(blocks) >= MAX_DOCX_BLOCKS:
@@ -109,22 +168,36 @@ def parse_docx_file(path: Path) -> tuple[str, dict[str, Any], str]:
         if isinstance(child, CT_P):
             para = Paragraph(child, doc)
             text = para.text.strip()
-            if not text:
+            img_markers = (
+                _extract_docx_paragraph_images(
+                    child,
+                    doc,
+                    staging_dir=staging_dir,
+                    attachments=attachments,
+                    seen_sha256=seen_sha256,
+                    fig_counter=fig_counter,
+                )
+                if (extract_images and staging_dir is not None)
+                else []
+            )
+            if not text and not img_markers:
                 continue
-            paragraph_count += 1
-            style_name = (para.style.name if para.style else "") or ""
-            if style_name.startswith("Heading"):
-                suffix = style_name.replace("Heading", "").strip()
-                level = int(suffix) if suffix.isdigit() else 2
-                level = max(1, min(level, 6))
-                if level == 1 and not title:
+            if text:
+                paragraph_count += 1
+                style_name = (para.style.name if para.style else "") or ""
+                if style_name.startswith("Heading"):
+                    suffix = style_name.replace("Heading", "").strip()
+                    level = int(suffix) if suffix.isdigit() else 2
+                    level = max(1, min(level, 6))
+                    if level == 1 and not title:
+                        title = text
+                    blocks.append(f"{'#' * level} {text}")
+                elif style_name == "Title" and not title:
                     title = text
-                blocks.append(f"{'#' * level} {text}")
-            elif style_name == "Title" and not title:
-                title = text
-                blocks.append(f"# {text}")
-            else:
-                blocks.append(text)
+                    blocks.append(f"# {text}")
+                else:
+                    blocks.append(text)
+            blocks.extend(img_markers)
         elif isinstance(child, CT_Tbl):
             tbl = Table(child, doc)
             table_count += 1
@@ -139,7 +212,16 @@ def parse_docx_file(path: Path) -> tuple[str, dict[str, Any], str]:
         "paragraph_count": paragraph_count,
         "table_count": table_count,
     }
-    return title or path.stem, metadata, "\n\n".join(blocks)
+    if attachments:
+        metadata["extracted_image_count"] = len(attachments)
+    return title or path.stem, metadata, "\n\n".join(blocks), attachments
+
+
+def parse_docx_file(path: Path) -> tuple[str, dict[str, Any], str]:
+    title, metadata, md_body, _ = parse_docx_with_images(
+        path, staging_dir=None, extract_images=False
+    )
+    return title, metadata, md_body
 
 
 def parse_xlsx_file(path: Path) -> tuple[str, dict[str, Any], str]:
@@ -190,7 +272,16 @@ def parse_xlsx_file(path: Path) -> tuple[str, dict[str, Any], str]:
 
 
 def _extract_pptx_shape(
-    shape: Any, title_shape: Any, parts: list[str], *, depth: int = 0
+    shape: Any,
+    title_shape: Any,
+    parts: list[str],
+    *,
+    slide_idx: int = 0,
+    staging_dir: Path | None = None,
+    attachments: list[ParsedAttachment] | None = None,
+    seen_sha256: set[str] | None = None,
+    slide_img_counter: list[int] | None = None,
+    depth: int = 0,
 ) -> None:
     if depth > MAX_PPTX_GROUP_DEPTH:
         return
@@ -204,18 +295,66 @@ def _extract_pptx_shape(
         tbl_md = _office_table_to_markdown(shape.table.rows)
         if tbl_md:
             parts.append(tbl_md)
+    if (
+        staging_dir is not None
+        and attachments is not None
+        and seen_sha256 is not None
+        and slide_img_counter is not None
+        and getattr(shape, "shape_type", None) == MSO_SHAPE_TYPE.PICTURE
+    ):
+        try:
+            pic_img = shape.image
+            blob = pic_img.blob
+            stem_hint = getattr(pic_img, "filename", None) or f"slide_{slide_idx}_image"
+        except Exception:
+            blob = b""
+            stem_hint = f"slide_{slide_idx}_image"
+        if isinstance(blob, (bytes, bytearray)) and blob:
+            next_img = slide_img_counter[0] + 1
+            ref_id = f"img-{len(attachments) + 1}"
+            att = stage_embedded_image(
+                bytes(blob),
+                staging_dir=staging_dir,
+                ref_id=ref_id,
+                stem_hint=str(stem_hint),
+                locator=f"Slide {slide_idx} / Image {next_img}",
+                seen_sha256=seen_sha256,
+                count_so_far=len(attachments),
+            )
+            if att is not None:
+                slide_img_counter[0] = next_img
+                attachments.append(att)
+                parts.append(f"![Slide {slide_idx} Image {next_img}](asset://{att.ref_id})")
     group_shapes = getattr(shape, "shapes", None)
     if group_shapes is not None:
         for sub_shape in group_shapes:
-            _extract_pptx_shape(sub_shape, title_shape, parts, depth=depth + 1)
+            _extract_pptx_shape(
+                sub_shape,
+                title_shape,
+                parts,
+                slide_idx=slide_idx,
+                staging_dir=staging_dir,
+                attachments=attachments,
+                seen_sha256=seen_sha256,
+                slide_img_counter=slide_img_counter,
+                depth=depth + 1,
+            )
 
 
-def parse_pptx_file(path: Path) -> tuple[str, dict[str, Any], str]:
+def parse_pptx_with_images(
+    path: Path,
+    *,
+    staging_dir: Path | None = None,
+    extract_images: bool = True,
+) -> tuple[str, dict[str, Any], str, list[ParsedAttachment]]:
+    """Parse PPTX slides/tables/notes and optionally stage meaningful embedded figures."""
     _validate_ooxml_zip(path)
     prs = Presentation(str(path))
     slides_md: list[str] = []
     first_title = ""
     total_slides = len(prs.slides)
+    attachments: list[ParsedAttachment] = []
+    seen_sha256: set[str] = set()
 
     for idx, slide in enumerate(prs.slides, start=1):
         if idx > MAX_PPTX_SLIDES:
@@ -230,9 +369,19 @@ def parse_pptx_file(path: Path) -> tuple[str, dict[str, Any], str]:
 
         header = f"## Slide {idx}" + (f": {slide_title}" if slide_title else "")
         parts: list[str] = [header]
+        slide_img_counter = [0]
 
         for shape in slide.shapes:
-            _extract_pptx_shape(shape, title_shape, parts)
+            _extract_pptx_shape(
+                shape,
+                title_shape,
+                parts,
+                slide_idx=idx,
+                staging_dir=staging_dir if extract_images else None,
+                attachments=attachments if extract_images else None,
+                seen_sha256=seen_sha256 if extract_images else None,
+                slide_img_counter=slide_img_counter if extract_images else None,
+            )
 
         if slide.has_notes_slide and slide.notes_slide.notes_text_frame:
             notes = slide.notes_slide.notes_text_frame.text.strip()
@@ -242,4 +391,13 @@ def parse_pptx_file(path: Path) -> tuple[str, dict[str, Any], str]:
         slides_md.append("\n\n".join(parts))
 
     metadata: dict[str, Any] = {"slide_count": total_slides}
-    return first_title or path.stem, metadata, "\n\n".join(slides_md)
+    if attachments:
+        metadata["extracted_image_count"] = len(attachments)
+    return first_title or path.stem, metadata, "\n\n".join(slides_md), attachments
+
+
+def parse_pptx_file(path: Path) -> tuple[str, dict[str, Any], str]:
+    title, metadata, md_body, _ = parse_pptx_with_images(
+        path, staging_dir=None, extract_images=False
+    )
+    return title, metadata, md_body

@@ -76,7 +76,12 @@ from makulore.models import (
     ValidationReport,
     ValidationTitleResult,
 )
-from makulore.utils import allocate_elastic_quota, truncate_text
+from makulore.utils import (
+    allocate_elastic_quota,
+    extract_asset_refs,
+    extract_local_image_uuids,
+    truncate_text,
+)
 
 MAX_ASK_RECORDS = 500
 ASK_HEADING_CAP_RATIO = 0.85
@@ -3062,6 +3067,11 @@ class MakuloreRepository:
 
                 if entry.source_ref not in valid_source_refs:
                     msg = f"Unknown source_ref {entry.source_ref!r}"
+                    entry_error = f"{entry_error}; {msg}" if entry_error else msg
+
+                bad_assets = sorted(extract_asset_refs(entry.content_md) - valid_source_refs)
+                if bad_assets:
+                    msg = f"Unknown asset reference(s) in content_md: {', '.join(bad_assets)}"
                     entry_error = f"{entry_error}; {msg}" if entry_error else msg
 
                 resolved_linked_paths: list[str] = []
@@ -6221,6 +6231,11 @@ class MakuloreRepository:
 
             # 12. orphan_source
             if "orphan_source" in enabled_checks and scoped_folder is None and scoped_title is None:
+                inline_referenced_source_uuids: set[str] = set()
+                for rr in active_rec_rows:
+                    inline_referenced_source_uuids.update(
+                        extract_local_image_uuids(str(rr["content_md"]))
+                    )
                 orphan_src_rows = conn.execute(
                     """
                     SELECT s.uuid, s.title, s.source_type, s.created_at
@@ -6247,6 +6262,8 @@ class MakuloreRepository:
                 ).fetchall()
                 for sr in orphan_src_rows:
                     suuid = str(sr["uuid"])
+                    if suuid in inline_referenced_source_uuids:
+                        continue
                     stitle = str(sr["title"] or suuid[:8])
                     add_issue(
                         "orphan_source",

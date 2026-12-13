@@ -5,13 +5,15 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 from makulore.models import ParsedDocument
-from makulore.parsers import compute_sha256
+from makulore.parsers import MAX_LOCAL_FILE_BYTES, compute_sha256
 from makulore.parsers._utils import extract_markdown_h1, html_to_markdown, sanitize_filename
+from makulore.parsers.media import MAX_IMAGE_PIXELS, SUPPORTED_IMAGE_EXTENSIONS
 from makulore.parsers.web import _validate_http_url
 
 _WIN_CLIPBOARD_PS = r"""
@@ -139,6 +141,48 @@ def read_clipboard() -> tuple[str, str]:
     if not html_content.strip() and not plain_text.strip():
         raise ValueError("Clipboard is empty (no text or HTML found).")
     return html_content, plain_text
+
+
+def read_clipboard_image(staging_dir: Path) -> Path | None:
+    """Capture an image or single copied image file path from the OS clipboard, if present."""
+    try:
+        from PIL import Image, ImageGrab
+    except Exception:
+        return None
+
+    try:
+        grabbed = ImageGrab.grabclipboard()
+    except Exception:
+        return None
+
+    if grabbed is None:
+        return None
+
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    if isinstance(grabbed, Image.Image):
+        with grabbed:
+            width, height = grabbed.size
+            if width <= 0 or height <= 0 or width * height > MAX_IMAGE_PIXELS:
+                return None
+            dest = staging_dir / "clipboard-image.png"
+            grabbed.save(dest, format="PNG")
+            return dest
+
+    if isinstance(grabbed, list) and len(grabbed) == 1:
+        candidate = Path(str(grabbed[0]))
+        if (
+            candidate.exists()
+            and candidate.is_file()
+            and candidate.suffix.lower() in SUPPORTED_IMAGE_EXTENSIONS
+            and candidate.stat().st_size <= MAX_LOCAL_FILE_BYTES
+        ):
+            safe_name = sanitize_filename(
+                candidate.name, default="clipboard-image" + candidate.suffix.lower()
+            )
+            dest = staging_dir / safe_name
+            shutil.copy2(candidate, dest)
+            return dest
+    return None
 
 
 def _infer_title(md_body: str, html_title: str, explicit_title: str, default_title: str) -> str:

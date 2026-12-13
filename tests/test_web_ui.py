@@ -2064,3 +2064,70 @@ def test_web_ui_manage_lint_rbac_filters_and_links(tmp_path: Path) -> None:
     edit_user_resp = admin_client.get(f"/manage/users/{alice['id']}/edit")
     assert edit_user_resp.status_code == 200
     assert edit_user_resp.headers.get("cache-control") == "no-store"
+
+
+def test_web_ui_renders_inline_record_image_and_source_preview(tmp_path: Path) -> None:
+    """Verify inline /sources/<uuid>/raw images render in Wiki view and on Source viewer page."""
+    import io
+
+    from PIL import Image
+
+    cfg = ServerConfig(
+        data_dir=tmp_path / "data",
+        auth_mode="token",
+        admin_user="admin",
+        admin_password="pw",
+        admin_token="mk_img_admin",
+    )
+    app = create_app(cfg)
+    client = TestClient(app)
+    client.post("/login", data={"username": "admin", "password": "pw"}, follow_redirects=False)
+    hdr = {"Authorization": "Bearer mk_img_admin"}
+
+    client.post("/api/v1/titles", headers=hdr, json={"folder_path": "eng", "name": "Visuals"})
+    buf = io.BytesIO()
+    Image.new("RGB", (200, 140), color=(30, 110, 200)).save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    src = client.post(
+        "/api/v1/sources/upload",
+        headers=hdr,
+        files={"file": ("diagram.png", png_bytes, "image/png")},
+        data={"title": "Service Diagram", "parsed_markdown": "OAuth service diagram"},
+    ).json()
+
+    commit = client.post(
+        "/api/v1/ingest/commit",
+        headers=hdr,
+        json={
+            "primary_source_uuid": src["uuid"],
+            "entries": [
+                {
+                    "title_ref": "eng/visuals",
+                    "heading_path": ["Architecture"],
+                    "content_md": (
+                        f"**Service Diagram**\n\nToken exchange sequence.\n\n"
+                        f"![Service Diagram](/sources/{src['uuid']}/raw)\n\n"
+                        f"![Evil](https://evil.example.com/x.png)"
+                    ),
+                    "source_uuid": src["uuid"],
+                }
+            ],
+        },
+    )
+    assert commit.status_code == 201
+
+    wiki_resp = client.get("/kb/eng/visuals")
+    assert wiki_resp.status_code == 200
+    assert f'<img class="wiki-inline-image" src="/sources/{src["uuid"]}/raw"' in wiki_resp.text
+    assert "https://evil.example.com/x.png" not in wiki_resp.text
+
+    src_page = client.get(f"/sources/{src['uuid']}")
+    assert src_page.status_code == 200
+    assert "<h2>Image Preview</h2>" in src_page.text
+    assert f'<img class="source-image-preview" src="/sources/{src["uuid"]}/raw"' in src_page.text
+
+    raw_img = client.get(f"/sources/{src['uuid']}/raw")
+    assert raw_img.status_code == 200
+    assert raw_img.headers["content-type"].startswith("image/png")
+    assert raw_img.content == png_bytes

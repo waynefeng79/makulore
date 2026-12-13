@@ -6,11 +6,14 @@ import os
 import re
 import stat
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 
 _FENCE_LINE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+ASSET_IMAGE_MD_RE = re.compile(r"(!\[(?:\\.|[^\]\\])*\]\()asset://([A-Za-z0-9_-]+)(\))")
+LOCAL_IMAGE_MD_RE = re.compile(r"!\[((?:\\.|[^\]\\])*)\]\(/sources/([0-9a-fA-F-]+)/raw\)")
+LOCAL_SOURCE_RAW_IMAGE_RE = re.compile(r"^/sources/([0-9a-fA-F-]+)/raw$")
 
 
 @contextmanager
@@ -200,3 +203,71 @@ def truncate_text(text: str, max_len: int) -> str:
     if max_len <= 3:
         return clean[:max_len]
     return clean[: max_len - 3].rstrip() + "..."
+
+
+def _iter_non_fenced_lines(md_text: str) -> Iterator[tuple[str, bool]]:
+    """Yield `(line, outside_fence)` preserving line endings for each line of `md_text`."""
+    tracker = FenceTracker()
+    for line in md_text.splitlines(keepends=True):
+        toggled = tracker.step(line)
+        yield line, (not toggled and not tracker.in_fence)
+
+
+def extract_asset_refs(md_text: str) -> set[str]:
+    """Return unique `![...](asset://<ref_id>)` identifiers outside fenced code blocks."""
+    if not md_text or "asset://" not in md_text:
+        return set()
+    refs: set[str] = set()
+    for line, outside in _iter_non_fenced_lines(md_text):
+        if outside and "asset://" in line:
+            for match in ASSET_IMAGE_MD_RE.finditer(line):
+                refs.add(match.group(2))
+    return refs
+
+
+def rewrite_asset_refs(md_text: str, uuid_map: Mapping[str, str]) -> str:
+    """Rewrite `![...](asset://<ref_id>)` outside fences to `/sources/<uuid>/raw` URLs."""
+    if not md_text or "asset://" not in md_text:
+        return md_text
+
+    def _repl(match: re.Match[str]) -> str:
+        ref = match.group(2)
+        uid = uuid_map.get(ref)
+        return f"{match.group(1)}/sources/{uid}/raw{match.group(3)}" if uid else match.group(0)
+
+    out: list[str] = []
+    for line, outside in _iter_non_fenced_lines(md_text):
+        if outside and "asset://" in line:
+            out.append(ASSET_IMAGE_MD_RE.sub(_repl, line))
+        else:
+            out.append(line)
+    return "".join(out)
+
+
+def extract_local_image_uuids(md_text: str) -> list[str]:
+    """Return ordered unique source UUIDs from `![...](/sources/<uuid>/raw)` outside fences."""
+    if not md_text or "/sources/" not in md_text:
+        return []
+    seen: dict[str, None] = {}
+    for line, outside in _iter_non_fenced_lines(md_text):
+        if outside and "/sources/" in line:
+            for match in LOCAL_IMAGE_MD_RE.finditer(line):
+                seen.setdefault(match.group(2), None)
+    return list(seen.keys())
+
+
+def rewrite_local_image_md(md_text: str, replacer: Callable[[str, str], str]) -> str:
+    """Rewrite `![alt](/sources/<uuid>/raw)` outside fences using `replacer(alt, uuid)`."""
+    if not md_text or "/sources/" not in md_text:
+        return md_text
+
+    def _repl(match: re.Match[str]) -> str:
+        return replacer(match.group(1), match.group(2))
+
+    out: list[str] = []
+    for line, outside in _iter_non_fenced_lines(md_text):
+        if outside and "/sources/" in line:
+            out.append(LOCAL_IMAGE_MD_RE.sub(_repl, line))
+        else:
+            out.append(line)
+    return "".join(out)

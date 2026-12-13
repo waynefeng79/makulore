@@ -1,6 +1,6 @@
 ---
 name: makulore-ingest
-description: Ingest local files (Outlook .msg/.eml, PDF, DOCX, XLSX, PPTX, TXT, MD, JSON), currently open Classic Outlook emails (`outlook`), clipboard/Teams messages (`clipboard`), raw text, and web/JIRA/Confluence pages into the shared Makulore knowledge base using the optimized two-stage pipeline, or search existing KB knowledge.
+description: Ingest local files (Outlook .msg/.eml, PDF, DOCX, XLSX, PPTX, TXT, MD, JSON, PNG/JPG/WEBP/GIF images, plus embedded PDF/PPTX/DOCX figures), currently open Classic Outlook emails (`outlook`), clipboard/Teams messages or screenshots (`clipboard`), raw text, and web/JIRA/Confluence pages into the shared Makulore knowledge base using the optimized two-stage pipeline, or search existing KB knowledge.
 ---
 
 # Makulore Knowledge Base Ingestion & Query Workflow
@@ -19,10 +19,13 @@ Call MCP tool `prepare_ingestion_tool`:
 *(CLI fallback: `makulore ingest prepare "<file-or-url|outlook|clipboard>" --json`, or `makulore ingest prepare - --text "<passage>" --title "<title>" --json` / `< fetched_page.md`)*
 
 Inspect the returned compact JSON:
-- `source`: metadata, `original_filename` / `canonical_url`, and any extracted email `attachments` (each with a `ref_id` such as `"att-1"`).
+- `source`: metadata, `original_filename` / `canonical_url`, and any extracted email `attachments` or document figures (`ref_id` such as `"att-1"` or `"img-1"`, with optional `metadata.inspect_path` / `metadata.locator`).
 - `chunked` and `chunks`: structure-aware chunks (split along Page / Slide / Sheet / Heading boundaries when a source is large):
   - When `chunked` is `false` (small source), `chunks` contains `content_md` inline — no extra fetch needed.
   - When `chunked` is `true` (large source), `chunks` contains chunk metadata (`chunk_id`, `source_ref`, `locator`, `char_count`, `preview`). Call `get_ingestion_chunks(staging_dir="<staging_dir>", chunk_ids=[...])` *(or CLI: `makulore ingest chunks "<staging_dir>" --chunk-id "<id>" --json`)* on demand to read chunk content.
+- **Images & Embedded Document Figures (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `clipboard` screenshots, and PDF/PPTX/DOCX figures):**
+  - Standalone images set `source.metadata.media_type = "image"`, and documents with extracted figures inject `![...](asset://img-N)` placeholders inside chunks alongside matching entries in `source.attachments`.
+  - Call `get_ingestion_media(staging_dir="<staging_dir>", ref_ids=["primary"])` *(or `ref_ids=["img-1", ...]`, omit `ref_ids` to inspect the first 5 staged images)* or inspect the file at `metadata.inspect_path` directly before drafting records. Only images referenced via `asset://...` or `source_ref` are uploaded on commit.
 - `duplicate`: if non-null, warn the user that this file (`sha256`), email (`Message-ID`), or URL (`canonical_url`) was already ingested (`duplicate.uuid`, `duplicate.record_count` records) and ask whether to `append`, `supersede_previous`, `replace_previous`, or skip.
 - `catalog`: the full untruncated Stage 1 tree:
   - `folders`: folder paths (`""` for root) with shared `description` (`has_system_prompt` indicates inherited extraction rules loaded in Stage 2).
@@ -68,7 +71,8 @@ For each returned Title context (and only the chunks that matched it):
    - Only propose a **new** heading path when no existing heading is suitable. Name it for the topic, not for the individual record, even if it starts with just one record.
 4. If a new record directly updates or replaces an existing active record returned under `selected_headings`, set `supersedes_uuid` to the old record's UUID.
 5. Set `source_ref` to `"primary"` (or the attachment's `ref_id` such as `"att-1"` if the fact came from an extracted email attachment).
-6. If a record meaningfully references another active Title (or a proposed Title in `new_titles`), attach its path in `linked_title_refs` (e.g. `["eng/auth-service"]`) instead of embedding raw `[[...]]` link syntax inside `content_md`. Never link a record to its own Title, and link selectively (concrete cross-references only).
+6. For key diagrams, charts, or standalone screenshots worth showing inline in the Web UI, include `![descriptive caption](asset://primary)` or `![descriptive caption](asset://img-1)` inside `content_md` together with the synthesized text — Makulore uploads referenced image assets automatically on commit and rewrites `asset://...` to `/sources/<uuid>/raw`.
+7. If a record meaningfully references another active Title (or a proposed Title in `new_titles`), attach its path in `linked_title_refs` (e.g. `["eng/auth-service"]`) instead of embedding raw `[[...]]` link syntax inside `content_md`. Never link a record to its own Title, and link selectively (concrete cross-references only).
 
 ### Step 4: Validate, Preview, Edit & Commit (`validate_ingestion_plan` + `commit_ingestion_plan`)
 1. Validate your `entries` (and any proposed `new_titles`) directly with `plan_template_path` (which hydrates the full unchunked `source` without echoing `parsed_markdown`):
@@ -89,7 +93,7 @@ When checking prior art or looking up specific items during ingestion *(for mult
 - CLI fallback: `makulore search "<query>" --json`, `makulore titles list --include-archived --json`, `makulore headings get --heading-id ... --json`, `makulore titles get "<title_path>" --json`, `makulore sources show "<source_uuid>" --json`
 
 ## Complete MCP Tool Reference (`makulore mcp`)
-- Ingestion: `prepare_ingestion_tool`, `get_ingestion_chunks`, `get_headings`, `validate_ingestion_plan`, `commit_ingestion_plan`
+- Ingestion: `prepare_ingestion_tool`, `get_ingestion_chunks`, `get_ingestion_media`, `get_headings`, `validate_ingestion_plan`, `commit_ingestion_plan`
 - Folders, Titles & Records: `list_folders`, `set_folder_prompt`, `list_titles`, `get_titles`, `create_title`, `update_title`, `update_record`
 - Heading-First Q&A & Lint (`makulore-ask`, `makulore-lint`): `ask_prepare`, `ask_retrieve`, `ask_save_answer`, `ask_set_feedback`, `lint_kb`
 - Search & Sources: `search_kb`, `get_source`

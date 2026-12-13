@@ -99,6 +99,15 @@
   </div>
 {% endif %}
 
+{% if is_image and source.stored_relpath %}
+  <div class="card">
+    <h2>Image Preview</h2>
+    <a href="/sources/{{ source.uuid }}/raw" target="_blank" rel="noopener noreferrer">
+      <img class="source-image-preview" src="/sources/{{ source.uuid }}/raw" alt="{{ source.title }}">
+    </a>
+  </div>
+{% endif %}
+
 {% if preview_html %}
   <div class="card">
     <h2>Parsed Content Preview</h2>

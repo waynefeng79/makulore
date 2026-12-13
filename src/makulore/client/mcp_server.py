@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import atexit
+import base64
 import functools
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+
+from mcp.types import ImageContent, TextContent
 
 try:
     from mcp.server.mcpserver import MCPServer
@@ -35,6 +38,7 @@ from makulore.models import (
     TitleStatus,
     TitleUpdate,
 )
+from makulore.parsers.media import SUPPORTED_IMAGE_EXTENSIONS, encode_image_for_mcp
 
 mcp = MCPServer("makulore")
 
@@ -141,7 +145,7 @@ def prepare_ingestion_tool(
     max_chunk_chars: int = DEFAULT_MAX_CHUNK_CHARS,
     use_decision_model: bool | None = None,
 ) -> dict[str, Any]:
-    """Parse and structure-chunk a local file, Outlook email ('outlook'), clipboard ('clipboard'), raw text ('-' + prefetched_content), or URL; check duplicates and return the full Heading catalog (or pre-triaged extraction_context when a decision model is enabled)."""
+    """Parse and structure-chunk a local file (documents, `.png`/`.jpg`/`.webp`/`.gif` images, plus embedded PDF/PPTX/DOCX figures), Outlook email ('outlook'), clipboard ('clipboard' text or screenshot), raw text ('-' + prefetched_content), or URL; check duplicates and return the full Heading catalog (or pre-triaged extraction_context when a decision model is enabled)."""
     if target == "-" and prefetched_content is None:
         raise ValueError("prefetched_content is required when target is '-' in MCP mode")
     explicit_out = Path(out_dir).expanduser() if (out_dir and out_dir.strip()) else None
@@ -170,6 +174,91 @@ def get_ingestion_chunks(
     """Read staged source chunks from staging_dir on demand (all chunks if chunk_ids is omitted)."""
     chunks = read_staged_chunks(Path(staging_dir), chunk_ids=chunk_ids)
     return [c.model_dump(exclude={"chunk_path"}) for c in chunks]
+
+
+@mcp.tool()
+@_mcp_error_boundary
+def get_ingestion_media(
+    staging_dir: str,
+    ref_ids: list[str] | None = None,
+) -> list[TextContent | ImageContent]:
+    """Return staged standalone/embedded images from `staging_dir` for multimodal inspection (max 5 images per call)."""
+    staging_root = Path(staging_dir).expanduser().resolve()
+    plan_path = staging_root / "plan_template.json"
+    if not plan_path.is_file():
+        raise ValueError(f"Staging plan_template.json not found in {staging_root}")
+
+    plan = IngestionPlan.model_validate_json(plan_path.read_text(encoding="utf-8-sig"))
+    primary_local = Path(plan.source.local_path).resolve() if plan.source.local_path else None
+    candidates: dict[str, tuple[Path, dict[str, Any], bool]] = {}
+    if plan.source.metadata.get("media_type") == "image":
+        raw_p = str(plan.source.metadata.get("inspect_path") or plan.source.local_path or "").strip()
+        if raw_p:
+            candidates["primary"] = (Path(raw_p).resolve(), plan.source.metadata, False)
+    for att in plan.source.attachments:
+        if att.metadata.get("media_type") == "image" and att.local_path:
+            candidates[att.ref_id] = (Path(att.local_path).resolve(), att.metadata, True)
+
+    if not candidates:
+        return [TextContent(type="text", text="No staged image assets found in this ingestion.")]
+
+    max_per_call = 5
+    if ref_ids is not None:
+        clean_refs = [r.strip() for r in ref_ids if r.strip()]
+        unknown = [r for r in clean_refs if r not in candidates]
+        if unknown:
+            raise ValueError(f"Unknown image ref_id(s): {', '.join(unknown)}")
+        if len(clean_refs) > max_per_call:
+            raise ValueError(f"Request at most {max_per_call} images per get_ingestion_media call")
+        selected = clean_refs
+        remaining: list[str] = []
+    else:
+        all_refs = list(candidates.keys())
+        selected = all_refs[:max_per_call]
+        remaining = all_refs[max_per_call:]
+
+    out: list[TextContent | ImageContent] = []
+    for ref in selected:
+        img_path, meta, must_stay_inside = candidates[ref]
+        if must_stay_inside:
+            try:
+                img_path.relative_to(staging_root)
+            except ValueError as exc:
+                raise ValueError(f"Staged asset path for {ref!r} escapes staging_dir") from exc
+        else:
+            in_staging = True
+            try:
+                img_path.relative_to(staging_root)
+            except ValueError:
+                in_staging = False
+            if not in_staging and (primary_local is None or img_path != primary_local):
+                raise ValueError(f"Image path for {ref!r} must be inside staging_dir or source.local_path")
+        if img_path.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
+            raise ValueError(f"Unsupported image extension for {ref!r}: {img_path.suffix!r}")
+        if not img_path.is_file():
+            raise ValueError(f"Image file missing for {ref!r}: {img_path}")
+        img_bytes, mime, w, h = encode_image_for_mcp(img_path)
+        b64 = base64.b64encode(img_bytes).decode("ascii")
+        loc = str(meta.get("locator") or "").strip()
+        loc_note = f" | locator={loc}" if loc else ""
+        out.append(
+            TextContent(
+                type="text",
+                text=f"ref_id={ref} | size={w}x{h} | markdown=![caption](asset://{ref}){loc_note}",
+            )
+        )
+        out.append(
+            ImageContent.model_validate({"type": "image", "data": b64, "mimeType": mime})
+        )
+
+    if remaining:
+        out.append(
+            TextContent(
+                type="text",
+                text=f"More staged images available ({len(remaining)} remaining): {', '.join(remaining)}. Call get_ingestion_media(staging_dir=..., ref_ids=[...]) to inspect them.",
+            )
+        )
+    return out
 
 
 @mcp.tool()

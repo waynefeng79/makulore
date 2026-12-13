@@ -3045,3 +3045,153 @@ def test_chunk_markdown_commonmark_nested_and_indented_fences() -> None:
     assert "## Still Inside Outer Fence" in chunks[0].content_md
     assert "Real Section" in chunks[0].locator
     assert chunks[1].locator == "Guide > Next Real Section"
+
+
+def test_image_and_pptx_media_ingest_mcp_and_okf_bundle(tmp_path: Path, monkeypatch) -> None:
+    """End-to-end: PNG & PPTX embedded images -> MCP get_ingestion_media -> commit rewrite -> OKF assets."""
+    import zipfile
+
+    from PIL import Image
+    from pptx import Presentation
+    from pptx.util import Inches
+
+    from makulore.client import mcp_server as mcp_mod
+    from makulore.client.ingest import build_plan_from_template, commit_plan, prepare_ingestion
+    from makulore.client.okf_export import export_okf_from_client
+    from makulore.config import ClientConfig
+    from makulore.models import IngestionPlanEntry
+
+    cfg = ServerConfig(
+        data_dir=tmp_path / "data",
+        auth_mode="token",
+        admin_user="admin",
+        admin_password="pw",
+        admin_token="mk_media_admin",
+    )
+    app = create_app(cfg)
+    tc = TestClient(app)
+    hdr = {"Authorization": "Bearer mk_media_admin"}
+    tc.put("/api/v1/folders", headers=hdr, json={"path": "eng", "description": "Engineering"})
+    tc.post("/api/v1/titles", headers=hdr, json={"folder_path": "eng", "name": "Media"})
+    tc.close()
+
+    client_cfg = ClientConfig(
+        server_url="http://testserver",
+        token="mk_media_admin",
+        user_name="admin",
+        decision_provider="none",
+        temp_dir=str(tmp_path / "prep_tmp"),
+    )
+    api_client = MakuloreClient(
+        "http://testserver",
+        token="mk_media_admin",
+        transport=_TestClientTransport(app),
+    )
+
+    # 1. Standalone PNG image prepare + MCP media inspection + commit
+    png_path = tmp_path / "flow.png"
+    Image.new("RGB", (240, 160), color=(20, 120, 210)).save(png_path, format="PNG")
+    prep_png = prepare_ingestion(
+        api_client, str(png_path), client_config=client_cfg, use_decision_model=False
+    )
+    assert prep_png.source.metadata["media_type"] == "image"
+    media_items = mcp_mod.get_ingestion_media(prep_png.staging_dir or "", ref_ids=["primary"])
+    assert len(media_items) == 2
+    assert "ref_id=primary" in media_items[0].text
+    assert media_items[1].type == "image" and media_items[1].mime_type == "image/png"
+
+    png_plan = build_plan_from_template(
+        Path(prep_png.plan_template_path or ""),
+        [
+            IngestionPlanEntry(
+                title_ref="eng/media",
+                heading_path=["Diagrams"],
+                content_md="**Token Flow**\n\nAccess flow diagram.\n\n![Token Flow](asset://primary)",
+            )
+        ],
+    )
+    png_res = commit_plan(
+        api_client,
+        plan=png_plan,
+        yes=True,
+        quiet=True,
+        cleanup_dir=Path(prep_png.staging_dir or ""),
+        client_config=client_cfg,
+    )
+    assert png_res is not None
+    assert f"![Token Flow](/sources/{png_res.primary_source_uuid}/raw)" in png_res.created_records[0].content_md
+    # Server source metadata must NOT retain local workstation inspect_path
+    png_src_detail = api_client.get_source(png_res.primary_source_uuid)
+    assert "inspect_path" not in png_src_detail.metadata
+    # Raw image source's parsed_markdown got synthesized with extracted record text for search
+    assert len(api_client.search("Access flow diagram", entity_type="source")) >= 1
+
+    # 2. PPTX with two embedded figures: inspect img-1 via MCP, reference ONLY img-1 in committed record
+    fig1 = tmp_path / "fig1.png"
+    fig2 = tmp_path / "fig2.png"
+    Image.new("RGB", (220, 180), color=(200, 80, 40)).save(fig1, format="PNG")
+    Image.new("RGB", (220, 180), color=(60, 170, 90)).save(fig2, format="PNG")
+    prs = Presentation()
+    s1 = prs.slides.add_slide(prs.slide_layouts[5])
+    s1.shapes.title.text = "Architecture"
+    s1.shapes.add_picture(str(fig1), Inches(1), Inches(2), width=Inches(2))
+    s1.shapes.add_picture(str(fig2), Inches(4), Inches(2), width=Inches(2))
+    pptx_path = tmp_path / "arch.pptx"
+    prs.save(str(pptx_path))
+
+    prep_pptx = prepare_ingestion(
+        api_client, str(pptx_path), client_config=client_cfg, use_decision_model=False
+    )
+    assert len(prep_pptx.source.attachments) == 2
+    pptx_media = mcp_mod.get_ingestion_media(prep_pptx.staging_dir or "", ref_ids=["img-1"])
+    assert len(pptx_media) == 2 and "ref_id=img-1" in pptx_media[0].text
+
+    pptx_plan = build_plan_from_template(
+        Path(prep_pptx.plan_template_path or ""),
+        [
+            IngestionPlanEntry(
+                title_ref="eng/media",
+                heading_path=["Slides"],
+                content_md=(
+                    "**Slide 1 Figure**\n\nCore architecture.\n\n"
+                    r"![Arch \[v2\]](asset://img-1)"
+                    "\n\n```md\n![Example](asset://img-999)\n```"
+                ),
+                locator="Slide 1 / Image 1",
+            )
+        ],
+    )
+    pptx_res = commit_plan(
+        api_client,
+        plan=pptx_plan,
+        yes=True,
+        quiet=True,
+        cleanup_dir=Path(prep_pptx.staging_dir or ""),
+        client_config=client_cfg,
+    )
+    assert pptx_res is not None
+    # Primary PPTX + only 1 referenced figure (img-1) uploaded; img-2 was NOT uploaded
+    pptx_detail = api_client.get_source(pptx_res.primary_source_uuid)
+    assert len(pptx_detail.children) == 1
+    child_uuid = pptx_detail.children[0].uuid
+    child_detail = api_client.get_source(child_uuid)
+    assert "inspect_path" not in child_detail.metadata
+    assert rf"![Arch \[v2\]](/sources/{child_uuid}/raw)" in pptx_res.created_records[0].content_md
+    assert "![Example](asset://img-999)" in pptx_res.created_records[0].content_md
+
+    # Embedded figure referenced via /sources/<uuid>/raw must not be flagged as orphan_source
+    orphan_rep = api_client.lint_kb(checks=["orphan_source"])
+    assert all(iss.source_uuid != child_uuid for iss in orphan_rep.issues)
+
+    # 3. OKF export bundles both referenced PNG images under assets/ and rewrites Markdown links (including escaped brackets)
+    okf_zip = tmp_path / "wiki-media-okf.zip"
+    exp = export_okf_from_client(api_client, okf_zip)
+    assert exp.titles_exported == 1
+    with zipfile.ZipFile(okf_zip, "r") as zf:
+        names = set(zf.namelist())
+        assert f"assets/{png_res.primary_source_uuid}.png" in names
+        assert f"assets/{child_uuid}.png" in names
+        media_md = zf.read("eng/media.md").decode("utf-8")
+        assert f"../assets/{png_res.primary_source_uuid}.png" in media_md
+        assert rf"![Arch \[v2\]](../assets/{child_uuid}.png)" in media_md
+    api_client.close()

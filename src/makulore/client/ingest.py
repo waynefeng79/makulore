@@ -50,10 +50,15 @@ from makulore.models import (
     ValidationReport,
 )
 from makulore.parsers import parse_local_file
-from makulore.parsers.clipboard import build_text_document, read_clipboard
+from makulore.parsers.clipboard import build_text_document, read_clipboard, read_clipboard_image
 from makulore.parsers.outlook_com import export_current_outlook_email
-from makulore.parsers.web import fetch_web_url, parse_stdin_url
-from makulore.utils import truncate_text
+from makulore.parsers.web import _validate_http_url, fetch_web_url, parse_stdin_url
+from makulore.utils import (
+    ASSET_IMAGE_MD_RE,
+    extract_asset_refs,
+    rewrite_asset_refs,
+    truncate_text,
+)
 
 
 def _is_url(target: str) -> bool:
@@ -136,15 +141,30 @@ def prepare_ingestion(
                 extract_attachments=extract_attachments,
             )
         elif _is_clipboard_target(target):
-            html_content, plain_text = read_clipboard()
-            doc = build_text_document(
-                plain_text,
-                staging_dir=staging_path,
-                html_content=html_content,
-                title=title or "",
-                url=url,
-                origin="clipboard",
-            )
+            try:
+                html_content, plain_text = read_clipboard()
+            except ValueError as clip_exc:
+                clip_img = read_clipboard_image(staging_path)
+                if clip_img is None:
+                    raise clip_exc
+                doc = parse_local_file(
+                    clip_img,
+                    staging_dir=staging_path,
+                    extract_attachments=extract_attachments,
+                )
+                doc.metadata["provider"] = "clipboard"
+                if url and url.strip():
+                    doc.metadata["source_url"] = _validate_http_url(url)
+                doc.title = title.strip() if (title and title.strip()) else "Clipboard Image"
+            else:
+                doc = build_text_document(
+                    plain_text,
+                    staging_dir=staging_path,
+                    html_content=html_content,
+                    title=title or "",
+                    url=url,
+                    origin="clipboard",
+                )
         else:
             doc = parse_local_file(
                 Path(target),
@@ -211,7 +231,7 @@ def prepare_ingestion(
         decision_triage: DecisionIngestTriageResult | None = None
         extraction_context: list[TitleExtractionContext] = []
         decision_triage_error: str | None = None
-        if catalog.titles:
+        if catalog.titles and doc.metadata.get("media_type") != "image":
             try:
                 with resolve_decision_client(
                     cfg,
@@ -472,11 +492,15 @@ def commit_plan(
         raise ValueError("Validation failed:\n" + "\n".join(report.errors))
 
     # Pre-validate referenced local files & source_refs before creating sources
-    referenced_refs = {e.source_ref for e in active_plan.entries if e.source_ref != "primary"}
+    referenced_refs: set[str] = {
+        e.source_ref for e in active_plan.entries if e.source_ref != "primary"
+    }
+    for e in active_plan.entries:
+        referenced_refs.update(extract_asset_refs(e.content_md) - {"primary"})
     att_by_ref = {att.ref_id: att for att in active_plan.source.attachments}
     missing_refs = referenced_refs - set(att_by_ref)
     if missing_refs:
-        raise ValueError(f"Unknown source_ref values in entries: {', '.join(sorted(missing_refs))}")
+        raise ValueError(f"Unknown source/asset ref values in entries: {', '.join(sorted(missing_refs))}")
     for ref in sorted(referenced_refs):
         att = att_by_ref[ref]
         if not att.local_path or not Path(att.local_path).is_file():
@@ -486,7 +510,25 @@ def commit_plan(
 
     effective_force = force or (active_plan.reingest_mode != "append")
 
+    # For raw image sources that still hold the staging placeholder, index agent-extracted record summaries.
+    upload_parsed_markdown = active_plan.source.parsed_markdown
+    if (
+        active_plan.source.metadata.get("media_type") == "image"
+        and upload_parsed_markdown.lstrip().startswith("![")
+        and "(asset://primary)" in upload_parsed_markdown
+        and active_plan.entries
+    ):
+        summarized = [
+            ASSET_IMAGE_MD_RE.sub("", e.content_md).strip()
+            for e in active_plan.entries
+        ]
+        upload_parsed_markdown = "\n\n---\n\n".join(s for s in summarized if s)
+
+    def _public_metadata(meta: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in meta.items() if k != "inspect_path"}
+
     # 1. Upload or register primary Source
+    primary_meta = _public_metadata(active_plan.source.metadata)
     if active_plan.source.source_type == "file":
         if not active_plan.source.local_path:
             raise ValueError("plan.source.local_path is required for file sources")
@@ -494,8 +536,8 @@ def commit_plan(
             primary_src = client.upload_source(
                 Path(active_plan.source.local_path),
                 title=active_plan.source.title,
-                metadata=active_plan.source.metadata,
-                parsed_markdown=active_plan.source.parsed_markdown,
+                metadata=primary_meta,
+                parsed_markdown=upload_parsed_markdown,
                 canonical_url=active_plan.source.canonical_url,
                 force=effective_force,
             )
@@ -514,8 +556,8 @@ def commit_plan(
                 SourceUrlCreate(
                     canonical_url=active_plan.source.canonical_url,
                     title=active_plan.source.title,
-                    metadata=active_plan.source.metadata,
-                    parsed_markdown=active_plan.source.parsed_markdown,
+                    metadata=primary_meta,
+                    parsed_markdown=upload_parsed_markdown,
                     force=effective_force,
                 )
             )
@@ -536,7 +578,7 @@ def commit_plan(
             uploaded_att = client.upload_source(
                 Path(att.local_path),
                 title=att.title or att.original_filename,
-                metadata=att.metadata,
+                metadata=_public_metadata(att.metadata),
                 parsed_markdown=att.parsed_markdown,
                 parent_source_uuid=primary_src_uuid,
                 force=False,
@@ -554,7 +596,7 @@ def commit_plan(
         CommitEntryPayload(
             title_ref=entry.title_ref,
             heading_path=entry.heading_path,
-            content_md=entry.content_md,
+            content_md=rewrite_asset_refs(entry.content_md, source_uuid_map),
             locator=entry.locator,
             supersedes_uuid=entry.supersedes_uuid,
             source_uuid=source_uuid_map[entry.source_ref],

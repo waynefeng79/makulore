@@ -7,6 +7,7 @@ import mimetypes
 from pathlib import Path
 
 from makulore.models import ParsedDocument
+from makulore.parsers.media import SUPPORTED_IMAGE_EXTENSIONS
 
 SUPPORTED_LOCAL_EXTENSIONS = {
     ".txt",
@@ -19,6 +20,7 @@ SUPPORTED_LOCAL_EXTENSIONS = {
     ".pptx",
     ".eml",
     ".msg",
+    *SUPPORTED_IMAGE_EXTENSIONS,
 }
 MAX_LOCAL_FILE_BYTES = 100 * 1024 * 1024
 
@@ -60,27 +62,45 @@ def parse_local_file(
 
     canonical_url: str | None = None
     try:
-        if ext in {".txt", ".md", ".markdown", ".json"}:
+        if ext in SUPPORTED_IMAGE_EXTENSIONS:
+            from makulore.parsers.media import parse_image_file
+
+            title, metadata, md_body, mime_type = parse_image_file(
+                resolved, staging_dir=staging_dir
+            )
+        elif ext in {".txt", ".md", ".markdown", ".json"}:
             from makulore.parsers.text import parse_text_file
 
             title, metadata, md_body = parse_text_file(resolved)
         elif ext == ".pdf":
-            from makulore.parsers.pdf import parse_pdf_file
+            from makulore.parsers.pdf import parse_pdf_with_images
 
-            title, metadata, md_body = parse_pdf_file(resolved)
+            title, metadata, md_body, attachments = parse_pdf_with_images(
+                resolved,
+                staging_dir=staging_dir,
+                extract_images=extract_attachments,
+            )
             mime_type = "application/pdf"
         elif ext == ".docx":
-            from makulore.parsers.office import parse_docx_file
+            from makulore.parsers.office import parse_docx_with_images
 
-            title, metadata, md_body = parse_docx_file(resolved)
+            title, metadata, md_body, attachments = parse_docx_with_images(
+                resolved,
+                staging_dir=staging_dir,
+                extract_images=extract_attachments,
+            )
         elif ext == ".xlsx":
             from makulore.parsers.office import parse_xlsx_file
 
             title, metadata, md_body = parse_xlsx_file(resolved)
         elif ext == ".pptx":
-            from makulore.parsers.office import parse_pptx_file
+            from makulore.parsers.office import parse_pptx_with_images
 
-            title, metadata, md_body = parse_pptx_file(resolved)
+            title, metadata, md_body, attachments = parse_pptx_with_images(
+                resolved,
+                staging_dir=staging_dir,
+                extract_images=extract_attachments,
+            )
         else:
             from makulore.parsers.email_parser import parse_email_file
 
