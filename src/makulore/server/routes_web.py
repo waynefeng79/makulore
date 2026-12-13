@@ -115,7 +115,7 @@ def _base_context(
             children=repo.build_folder_tree(catalog=catalog_list, folders=folders_list),
         )
     ]
-    current_url = _request_path_with_query(request)
+    current_url = _strip_flash_params(_request_path_with_query(request))
     ctx: dict[str, Any] = {
         "request": request,
         "user": user,
@@ -143,6 +143,18 @@ def _safe_return_to(return_to: str, default: str) -> str:
     if parsed.scheme or parsed.netloc:
         return default
     return cleaned
+
+
+def _strip_flash_params(url: str) -> str:
+    parts = urlsplit(url)
+    filtered = [
+        (k, v)
+        for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if k not in {"msg", "error"}
+    ]
+    return urlunsplit(
+        (parts.scheme, parts.netloc, parts.path, urlencode(filtered, quote_via=quote), parts.fragment)
+    )
 
 
 def _redirect_with_param(base_url: str, key: str, value: str) -> str:
@@ -746,7 +758,7 @@ def quick_create_title_submit(
     dest = (
         _redirect_with_param(target, "msg", f"Created {created.full_path}")
         if not return_to
-        else target
+        else _strip_flash_params(target)
     )
     return RedirectResponse(url=dest, status_code=status.HTTP_303_SEE_OTHER)
 
@@ -967,27 +979,32 @@ def delete_title_submit(
     sync: MarkdownSyncManager = Depends(get_sync),
 ) -> RedirectResponse:
     _require_web_admin(request, user)
+    target = _safe_return_to(return_to, "/manage/titles")
     ref_titles: set[str] = set()
     try:
         ref_titles = repo.list_referencing_title_ids([title_id])
         relpath = repo.delete_title(title_id)
-    except (NotFoundError, ValidationError):
+    except NotFoundError:
         relpath = ""
+    except ValidationError as exc:
+        return _redirect(target, "/manage/titles", error=str(exc))
     if relpath:
         sync.delete_title_file(relpath)
         if ref_titles:
             sync.sync_titles(repo, ref_titles)
     deleted_kb_path = f"/kb/{relpath[:-3]}" if relpath.endswith(".md") else ""
-    target = _safe_return_to(return_to, "/manage/titles")
     target_path = urlsplit(target).path.rstrip("/")
     if deleted_kb_path and target_path == deleted_kb_path.rstrip("/"):
-        dest = "/"
-    elif target_path == f"/manage/titles/{title_id}" or target_path.startswith(
+        return RedirectResponse(url="/", status_code=status.HTTP_303_SEE_OTHER)
+    if target_path == f"/manage/titles/{title_id}" or target_path.startswith(
         f"/manage/titles/{title_id}/"
     ):
-        dest = _redirect_with_param("/manage/titles", "msg", "Title deleted")
-    else:
-        dest = _redirect_with_param(target, "msg", "Title deleted") if not return_to else target
+        return _redirect("/manage/titles", "/manage/titles", msg="Title deleted")
+    dest = (
+        _redirect_with_param(target, "msg", "Title deleted")
+        if not return_to
+        else _strip_flash_params(target)
+    )
     return RedirectResponse(url=dest, status_code=status.HTTP_303_SEE_OTHER)
 
 
@@ -1102,7 +1119,7 @@ def quick_create_folder_submit(
     dest = (
         _redirect_with_param(target, "msg", f"Created folder {saved.path}")
         if not return_to
-        else target
+        else _strip_flash_params(target)
     )
     return RedirectResponse(url=dest, status_code=status.HTTP_303_SEE_OTHER)
 
@@ -1193,7 +1210,7 @@ def delete_folder_submit(
     dest = (
         _redirect_with_param(target, "msg", f"Deleted folder {path}")
         if not return_to
-        else target
+        else _strip_flash_params(target)
     )
     return RedirectResponse(url=dest, status_code=status.HTTP_303_SEE_OTHER)
 

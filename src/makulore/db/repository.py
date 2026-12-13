@@ -3042,7 +3042,7 @@ class MakuloreRepository:
                         seen_supersedes.add(entry.supersedes_uuid)
                     sup_row = conn.execute(
                         """
-                        SELECT r.uuid, t.status AS title_status
+                        SELECT r.uuid, r.status, t.status AS title_status
                         FROM records r
                         JOIN titles t ON t.id = r.title_id
                         WHERE r.uuid = ?
@@ -3054,6 +3054,9 @@ class MakuloreRepository:
                         entry_error = f"{entry_error}; {msg}" if entry_error else msg
                     elif str(sup_row["title_status"]) != "active":
                         msg = f"supersedes_uuid {entry.supersedes_uuid!r} belongs to an archived Title"
+                        entry_error = f"{entry_error}; {msg}" if entry_error else msg
+                    elif str(sup_row["status"]) != "active":
+                        msg = f"supersedes_uuid {entry.supersedes_uuid!r} is not active (status={str(sup_row['status'])!r})"
                         entry_error = f"{entry_error}; {msg}" if entry_error else msg
 
                 res_heading_path = entry.heading_path
@@ -3367,6 +3370,10 @@ class MakuloreRepository:
                         raise ConflictError(
                             f"Target record {entry.supersedes_uuid!r} belongs to an archived Title"
                         )
+                    if str(sup_row["status"]) != "active":
+                        raise ConflictError(
+                            f"Target record {entry.supersedes_uuid!r} is not active (status={str(sup_row['status'])!r})"
+                        )
                     conn.execute(
                         """
                         UPDATE records
@@ -3455,7 +3462,7 @@ class MakuloreRepository:
 
             old_title_id = existing["title_id"]
             old_title_row = conn.execute(
-                "SELECT folder_path, slug FROM titles WHERE id = ?",
+                "SELECT folder_path, slug, status FROM titles WHERE id = ?",
                 (old_title_id,),
             ).fetchone()
             old_title_path = (
@@ -3463,6 +3470,10 @@ class MakuloreRepository:
                 if old_title_row
                 else str(old_title_id)
             )
+            if old_title_row is not None and str(old_title_row["status"]) == "archived":
+                raise ValidationError(
+                    f"Cannot modify record in archived title {old_title_path!r}"
+                )
             old_heading_segments = self._compute_heading_path(conn, str(existing["heading_id"]))
             old_heading_path = " / ".join(old_heading_segments)
             affected_title_ids.add(old_title_id)
@@ -3719,11 +3730,22 @@ class MakuloreRepository:
         now = utc_now()
         with self.db.connection() as conn:
             row = conn.execute(
-                "SELECT title_id, heading_id, status, locator, content_md FROM records WHERE uuid = ?",
+                """
+                SELECT r.title_id, r.heading_id, r.status, r.locator, r.content_md,
+                       t.status AS title_status, t.folder_path, t.slug
+                FROM records r
+                JOIN titles t ON t.id = r.title_id
+                WHERE r.uuid = ?
+                """,
                 (record_uuid,),
             ).fetchone()
             if row is None:
                 raise NotFoundError(f"Record {record_uuid!r} not found")
+            if str(row["title_status"]) == "archived":
+                archived_path = full_title_path(row["folder_path"], row["slug"])
+                raise ValidationError(
+                    f"Cannot delete record in archived title {archived_path!r}"
+                )
             title_id = str(row["title_id"])
             hpath = " / ".join(self._compute_heading_path(conn, str(row["heading_id"])))
             del_changes: dict[str, Any] = {
@@ -5766,7 +5788,7 @@ class MakuloreRepository:
                 and total_active_titles_in_kb > 1
             ):
                 mention_targets: list[
-                    tuple[str, str, str, str, re.Pattern[str], re.Pattern[str] | None]
+                    tuple[str, str, str, str, re.Pattern[str] | None, re.Pattern[str] | None]
                 ] = []
                 for tr in all_active_title_rows:
                     t_tid = str(tr["id"])
@@ -5774,15 +5796,21 @@ class MakuloreRepository:
                     t_name = str(tr["name"]).strip()
                     fpath_lower = t_fpath.lower()
                     name_lower = t_name.lower()
-                    path_re = re.compile(
-                        rf"(?<![a-z0-9_/-]){re.escape(t_fpath)}(?![a-z0-9_/-])",
-                        re.IGNORECASE,
+                    path_re = (
+                        re.compile(
+                            rf"(?<![a-z0-9_/-]){re.escape(t_fpath)}(?![a-z0-9_/-])",
+                            re.IGNORECASE,
+                        )
+                        if ("/" in t_fpath or len(t_fpath) >= 4)
+                        else None
                     )
                     name_re = (
                         re.compile(rf"(?<!\w){re.escape(t_name)}(?!\w)", re.IGNORECASE)
                         if len(t_name) >= 4
                         else None
                     )
+                    if path_re is None and name_re is None:
+                        continue
                     mention_targets.append(
                         (t_tid, t_fpath, fpath_lower, name_lower, path_re, name_re)
                     )
@@ -5806,7 +5834,7 @@ class MakuloreRepository:
                         if t_tid == src_tid or t_tid in already_linked:
                             continue
                         matched_text = ""
-                        if fpath_lower in body_lower:
+                        if path_re is not None and fpath_lower in body_lower:
                             m_path = path_re.search(body)
                             if m_path:
                                 matched_text = m_path.group(0)
@@ -6125,16 +6153,18 @@ class MakuloreRepository:
             )
         )
         counts_by_severity: dict[str, int] = {"warning": 0, "info": 0}
-        counts_by_code: dict[str, int] = {}
         for iss in issues:
             counts_by_severity[iss.severity] = counts_by_severity.get(iss.severity, 0) + 1
-            counts_by_code[iss.code] = counts_by_code.get(iss.code, 0) + 1
 
         filtered_issues = (
             [i for i in issues if i.severity == clean_severity]
             if clean_severity is not None
             else issues
         )
+        counts_by_code: dict[str, int] = {}
+        for iss in filtered_issues:
+            counts_by_code[iss.code] = counts_by_code.get(iss.code, 0) + 1
+
         total_issues = len(filtered_issues)
         truncated = total_issues > limit
         return LintReport(

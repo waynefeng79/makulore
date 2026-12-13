@@ -87,6 +87,8 @@ Use `token` authentication (`MAKULORE_AUTH_MODE=token`) and HTTPS termination on
    MAKULORE_ADMIN_PASSWORD=replace-with-strong-password
    MAKULORE_ADMIN_TOKEN=replace-with-strong-initial-token
    MAKULORE_SECRET_KEY=replace-with-random-32plus-char-secret
+   # Required when terminating HTTPS in Caddy or Nginx on the same host:
+   MAKULORE_TRUST_PROXY_HEADERS=true
    ```
    Generate random values on Linux/macOS with:
    ```bash
@@ -103,7 +105,7 @@ Use `token` authentication (`MAKULORE_AUTH_MODE=token`) and HTTPS termination on
 
 ### Reverse Proxy with HTTPS (Caddy / Nginx)
 
-Keep `MAKULORE_BIND_HOST=127.0.0.1` so port `8000` is not directly exposed, and put Caddy or Nginx in front.
+Keep `MAKULORE_BIND_HOST=127.0.0.1` so port `8000` is not directly exposed, set `MAKULORE_TRUST_PROXY_HEADERS=true` so CSRF checks and `Secure` session cookies honor `X-Forwarded-Proto`, and put Caddy or Nginx in front.
 
 **Caddy (`Caddyfile`):**
 ```caddyfile
@@ -144,6 +146,7 @@ MAKULORE_HOST=127.0.0.1
 MAKULORE_PORT=8000
 MAKULORE_AUTH_MODE=token
 MAKULORE_ALLOW_ANON_READ=false
+MAKULORE_TRUST_PROXY_HEADERS=true
 MAKULORE_SECRET_KEY=replace-with-random-secret
 ```
 
@@ -197,6 +200,10 @@ sudo systemctl enable --now makulore
 | `MAKULORE_TRUST_PROXY_HEADERS` | `false` | Set `true` behind a TLS-terminating reverse proxy (Caddy/Nginx) to trust `X-Forwarded-Proto`/`X-Forwarded-Host` for CSRF checks and `Secure` cookies. |
 | `MAKULORE_ASK_HIT_QUOTA` | `20` | Default Step 1 `makulore ask` BM25 record-hint quota (hard cap `100`). |
 | `MAKULORE_ASK_RECORD_QUOTA` | `40` | Default Step 2 `makulore ask` total record cap using an elastic 85%/15% dual split between selected headings and unseen BM25/RRF hits (hard cap `500`). |
+| `MAKULORE_LINT_BLOATED_HEADING` | `15` | Default heading record-count threshold for `bloated_heading` lint checks. |
+| `MAKULORE_LINT_BLOATED_TITLE` | `40` | Default title record-count threshold for `bloated_title` lint checks. |
+| `MAKULORE_LINT_STALE_DAYS` | `180` | Default age threshold in days for `stale_record` lint checks. |
+| `MAKULORE_LINT_DUPLICATE_SIMILARITY` | `0.65` | Default token Jaccard similarity threshold for `near_duplicate_records` lint checks. |
 
 ---
 
@@ -309,18 +316,18 @@ makulore titles list
 
 ### Step 3: Install the Coding-Agent Skills (`makulore skill install`)
 
-Makulore ships two standard Agent Skills—[makulore-ingest](../skills/makulore-ingest/SKILL.md) and [makulore-ask](../skills/makulore-ask/SKILL.md)—compatible with **Antigravity**, **Claude Code**, **GitHub Copilot**, **Codex**, and **Cursor**.
+Makulore ships three standard Agent Skills—[makulore-ingest](../skills/makulore-ingest/SKILL.md), [makulore-ask](../skills/makulore-ask/SKILL.md), and [makulore-lint](../skills/makulore-lint/SKILL.md)—compatible with **Antigravity**, **Claude Code**, **GitHub Copilot**, **Codex**, and **Cursor**.
 
-Install both globally for all supported agents:
+Install all three globally for all supported agents:
 
 ```bash
 makulore skill install
 ```
 
-By default this installs both skills globally (`--skill all --agent all --scope global`) into:
-- Antigravity: `~/.gemini/config/skills/makulore-{ingest,ask}`
-- Claude Code: `~/.claude/skills/makulore-{ingest,ask}`
-- Shared standard (`~/.agents/skills/makulore-{ingest,ask}`, picked up by GitHub Copilot, Codex, and Cursor)
+By default this installs all three skills globally (`--skill all --agent all --scope global`) into:
+- Antigravity: `~/.gemini/config/skills/makulore-{ingest,ask,lint}`
+- Claude Code: `~/.claude/skills/makulore-{ingest,ask,lint}`
+- Shared standard (`~/.agents/skills/makulore-{ingest,ask,lint}`, picked up by GitHub Copilot, Codex, and Cursor)
 
 *(Passing explicit `--agent copilot`, `--agent codex`, or `--agent cursor` installs into `~/.copilot/skills`, `~/.codex/skills`, or `~/.cursor/skills` respectively.)*
 

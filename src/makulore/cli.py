@@ -32,6 +32,8 @@ from makulore.models import (
     FolderUpsert,
     IngestionPlan,
     PasswordUpdate,
+    RecordStatus,
+    RecordUpdate,
     ReingestMode,
     TitleCreate,
     TitleStatus,
@@ -46,6 +48,7 @@ config_app = typer.Typer(help="View or update local Makulore client configuratio
 folders_app = typer.Typer(help="Manage shared folder descriptions and system prompts.", no_args_is_help=True)
 titles_app = typer.Typer(help="List, inspect, create, update, archive, restore, and delete KB Titles.", no_args_is_help=True)
 headings_app = typer.Typer(help="Fetch heading-scoped extraction context and records.", no_args_is_help=True)
+records_app = typer.Typer(help="Update or curate individual KB Records.", no_args_is_help=True)
 ingest_app = typer.Typer(help="Prepare, validate, and commit knowledge ingestion.", no_args_is_help=True)
 ask_app = typer.Typer(help="Heading-first Q&A retrieval, answer logging, feedback, and trace inspection.", no_args_is_help=True)
 sources_app = typer.Typer(help="Inspect and download ingested Sources.", no_args_is_help=True)
@@ -59,6 +62,7 @@ app.add_typer(config_app, name="config")
 app.add_typer(folders_app, name="folders")
 app.add_typer(titles_app, name="titles")
 app.add_typer(headings_app, name="headings")
+app.add_typer(records_app, name="records")
 app.add_typer(ingest_app, name="ingest")
 app.add_typer(ask_app, name="ask")
 app.add_typer(sources_app, name="sources")
@@ -373,7 +377,10 @@ def config_set(
         cfg.decision_threshold = decision_threshold
     if temp_dir is not None:
         cfg.temp_dir = temp_dir.strip()
-    saved_path = cfg.save()
+    try:
+        saved_path = cfg.save()
+    except OSError as exc:
+        _fail(f"Failed to save client configuration: {exc}")
     console.print(f"Saved configuration to [bold]{rich_escape(str(saved_path))}[/bold]")
 
 
@@ -1453,7 +1460,7 @@ def lint_cmd(
             limit=limit,
         )
     if json_out:
-        console.print_json(json.dumps(report.to_compact_dict()))
+        _safe_echo(json.dumps(report.to_compact_dict(), indent=2, ensure_ascii=False))
         return
 
     summary = (
@@ -1522,7 +1529,7 @@ def export_okf_cmd(
             base_url=base_url,
         )
     if json_out:
-        console.print_json(result.model_dump_json())
+        _emit_json(result)
         return
     scope_line = (
         f"[bold]Scope:[/bold] {rich_escape(result.scoped_folder)}\n"
@@ -1536,3 +1543,42 @@ def export_okf_cmd(
         f"{result.folders_indexed} index file(s), {result.files_written} total file(s)"
     )
     console.print(Panel.fit(summary, title="Makulore OKF Export"))
+
+
+@records_app.command("update")
+def records_update_cmd(
+    record_uuid: str = typer.Argument(..., help="Record UUID to update"),
+    content: str | None = typer.Option(None, "--content", help="Updated Markdown content"),
+    locator: str | None = typer.Option(None, "--locator", help="Updated locator string"),
+    title_id: str | None = typer.Option(None, "--title-id", help="Move record to another Title ID or path"),
+    heading: list[str] | None = typer.Option(None, "--heading", help="Target heading path segment (repeatable)"),
+    heading_id: str | None = typer.Option(None, "--heading-id", help="Move record to an existing Heading ID"),
+    status_val: RecordStatus | None = typer.Option(None, "--status", help="New status: active, superseded, or archived"),
+    superseded_by: str | None = typer.Option(None, "--superseded-by", help="Superseding Record UUID"),
+    link: list[str] | None = typer.Option(None, "--link", help="Linked Title ID or path (repeatable; replaces link list)"),
+    clear_links: bool = typer.Option(False, "--clear-links", help="Clear all linked Titles on this record"),
+    json_out: bool = typer.Option(False, "--json", help="Emit JSON"),
+) -> None:
+    """Update a Record's content, locator, heading placement, status, or wiki links (author/admin)."""
+    if clear_links and link is not None:
+        _fail("Use either --link or --clear-links, not both")
+    linked_ids: list[str] | None = [] if clear_links else link
+    payload = RecordUpdate(
+        content_md=content,
+        locator=locator,
+        title_id=title_id,
+        heading_path=heading,
+        heading_id=heading_id,
+        status=status_val,
+        superseded_by_uuid=superseded_by,
+        linked_title_ids=linked_ids,
+    )
+    with _api_client() as client:
+        updated = client.update_record(record_uuid, payload)
+    if json_out:
+        _emit_json(updated)
+        return
+    console.print(
+        f"Updated record [bold]{rich_escape(updated.uuid[:8])}[/bold] in "
+        f"[cyan]{rich_escape(updated.title_full_path)}[/cyan] ({rich_escape(updated.status)})"
+    )

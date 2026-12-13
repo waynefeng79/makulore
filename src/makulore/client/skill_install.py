@@ -66,6 +66,19 @@ def _is_link_or_junction(path: Path) -> bool:
     return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
 
 
+def _validate_skill_name(skill_name: str) -> str:
+    cleaned = (skill_name or "").strip()
+    if (
+        not cleaned
+        or cleaned in {".", ".."}
+        or "/" in cleaned
+        or "\\" in cleaned
+        or Path(cleaned).name != cleaned
+    ):
+        raise ValueError(f"Invalid skill name: {skill_name!r}")
+    return cleaned
+
+
 def resolve_skill_targets(
     agents: Sequence[str],
     *,
@@ -77,6 +90,7 @@ def resolve_skill_targets(
     """Resolve and deduplicate target installation directories for the requested agents."""
     if scope not in {"global", "project"}:
         raise ValueError(f"Invalid scope {scope!r}; expected 'global' or 'project'.")
+    skill_name = _validate_skill_name(skill_name)
 
     normalized = [a.strip().lower() for a in agents if a.strip()]
     if not normalized:
@@ -96,10 +110,15 @@ def resolve_skill_targets(
 
     if scope == "global":
         base = home_dir or Path.home()
+        copilot_home = (
+            Path(os.environ["COPILOT_HOME"]).expanduser()
+            if (home_dir is None and os.environ.get("COPILOT_HOME"))
+            else base / ".copilot"
+        )
         path_map: dict[str, Path] = {
             "antigravity": base / ".gemini" / "config" / "skills" / skill_name,
             "claude": base / ".claude" / "skills" / skill_name,
-            "copilot": base / ".copilot" / "skills" / skill_name,
+            "copilot": copilot_home / "skills" / skill_name,
             "codex": base / ".codex" / "skills" / skill_name,
             "cursor": base / ".cursor" / "skills" / skill_name,
             "agents": base / ".agents" / "skills" / skill_name,
@@ -164,7 +183,7 @@ def install_skill(
 ) -> list[SkillInstallResult]:
     """Install one or all bundled Makulore skills to coding-agent directories."""
     if source_skill_file is not None and skills is None:
-        selected_skills = [source_skill_file.parent.name]
+        selected_skills = [_validate_skill_name(source_skill_file.resolve().parent.name)]
     else:
         selected_skills = resolve_skill_names(skills)
         if source_skill_file is not None and len(selected_skills) > 1:

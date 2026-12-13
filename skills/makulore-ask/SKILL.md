@@ -24,11 +24,11 @@ Inspect the returned compact JSON:
 Select **all** candidate `heading_ids` whose Title/Heading `path` or `bm25_hits` could help answer the question (selecting a parent heading automatically includes all descendant child headings). `ask_retrieve` applies an **elastic 85% / 15% dual cap** over `record_quota` (default `40`): reserving 85% for selected headings and 15% for unseen BM25/RRF hits, automatically shifting any unused capacity between the two groups.
 
 - **Ground optional PRF queries in observed KB terms only:** Do **not** guess speculative paraphrases. Only add `queries` (or CLI `--query "<term>"`) when you observed concrete KB terms, flags, or identifiers in Step 1 that may appear in other Titles.
-- **Keep quotas parameterized if needed:** You may pass `record_hit_quota` in Step 1 or an explicit `record_quota` in Step 2 (up to `500`) when an unusually broad topic needs more context.
+- **Keep quotas parameterized if needed:** You may pass `record_hit_quota` (CLI `--hit-quota`) or `record_quota` (CLI `--record-quota`, for decision-model auto-retrieval) in Step 1, or `title_refs` (CLI `--title`) and `record_quota` (up to `500`) in Step 2 when an unusually broad topic needs more context.
 
 Call MCP tool `ask_retrieve(ask_id="<ask_id>", heading_ids=["<hid_1>", "<hid_2>"])` *(or CLI fallback: `makulore ask retrieve --ask-id "<ask_id>" --heading-id "<hid_1>" --heading-id "<hid_2>" --json`)*.
 
-Each returned record includes `uuid`, `title`, `heading`, `content_md`, `source_id`, `source_title`, and optional `locator`, `source_url`, and `matched_by`. If a retrieved record references deeper context in its original uploaded file/URL that isn't summarized in the record, you may optionally inspect MCP `get_source` *(or `makulore sources show "<source_uuid>" --json`)*.
+Each returned record includes `uuid`, `title`, `heading`, `content_md`, `source_id`, `source_title`, and optional `locator`, `source_url`, `linked_titles`, and `matched_by`. Use `linked_titles` to follow cross-title references if needed, or inspect MCP `get_source` *(or `makulore sources show "<source_uuid>" --json`)* when deeper original-file context isn't summarized in the record.
 
 ### Step 3: Synthesize Cited Answer & Save Trace
 1. Compose a concise, accurate answer grounded **strictly** in the retrieved `records`:

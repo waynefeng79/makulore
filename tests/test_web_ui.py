@@ -2020,3 +2020,30 @@ def test_web_ui_manage_lint_rbac_filters_and_links(tmp_path: Path) -> None:
     conflict_page = author_client.get("/manage/lint?folder=eng&title=eng/no-desc-title")
     assert conflict_page.status_code == 200
     assert "Specify either folder or title" in conflict_page.text
+
+    # Quick-create/delete redirects strip stale ?error= from return_to and emit ?msg= when no return_to
+    page_with_err = author_client.get("/manage/titles?error=stale_banner")
+    assert 'name="return_to" value="/manage/titles"' in page_with_err.text
+    quick_f = admin_client.post(
+        "/manage/folders/quick",
+        data={"parent_path": "", "name": "qa", "return_to": "/manage/folders?error=old"},
+        follow_redirects=False,
+    )
+    assert quick_f.status_code == 303
+    assert quick_f.headers["location"] == "/manage/folders"
+
+    quick_t = author_client.post(
+        "/manage/titles/quick",
+        data={"folder_path": "qa", "name": "Smoke"},
+        follow_redirects=False,
+    )
+    assert quick_t.status_code == 303
+    assert "msg=Created%20qa%2Fsmoke" in quick_t.headers["location"]
+
+    del_t = admin_client.post(
+        f"/manage/titles/{t_resp['id']}/delete",
+        data={"return_to": "/manage/titles?error=old"},
+        follow_redirects=False,
+    )
+    assert del_t.status_code == 303
+    assert del_t.headers["location"] == "/manage/titles"

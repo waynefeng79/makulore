@@ -38,31 +38,56 @@ from makulore.models import (
 
 mcp = MCPServer("makulore")
 
-_CLIENT_LOCK = threading.RLock()
-_SHARED_CLIENT: MakuloreClient | None = None
-_SHARED_CLIENT_KEY: tuple[str, str, str] | None = None
+class _ClientSlot:
+    def __init__(self, client: MakuloreClient, key: tuple[str, str, str]) -> None:
+        self.client = client
+        self.key = key
+        self.refs = 0
+        self.retired = False
+
+
+_CLIENT_LOCK = threading.Lock()
+_SHARED_SLOT: _ClientSlot | None = None
+
+
+def _get_or_rotate_slot(*, acquire_ref: bool = False) -> tuple[_ClientSlot, MakuloreClient | None]:
+    global _SHARED_SLOT
+    cfg = ClientConfig.load()
+    key = (cfg.server_url, cfg.token, cfg.user_name)
+    to_close: MakuloreClient | None = None
+    with _CLIENT_LOCK:
+        if _SHARED_SLOT is None or _SHARED_SLOT.key != key:
+            if _SHARED_SLOT is not None:
+                _SHARED_SLOT.retired = True
+                if _SHARED_SLOT.refs == 0:
+                    to_close = _SHARED_SLOT.client
+            _SHARED_SLOT = _ClientSlot(MakuloreClient.from_config(cfg), key)
+        if acquire_ref:
+            _SHARED_SLOT.refs += 1
+        return _SHARED_SLOT, to_close
 
 
 def get_client() -> MakuloreClient:
-    global _SHARED_CLIENT, _SHARED_CLIENT_KEY
-    cfg = ClientConfig.load()
-    key = (cfg.server_url, cfg.token, cfg.user_name)
-    with _CLIENT_LOCK:
-        if _SHARED_CLIENT is None or _SHARED_CLIENT_KEY != key:
-            if _SHARED_CLIENT is not None:
-                _SHARED_CLIENT.close()
-            _SHARED_CLIENT = MakuloreClient.from_config(cfg)
-            _SHARED_CLIENT_KEY = key
-        return _SHARED_CLIENT
+    slot, to_close = _get_or_rotate_slot(acquire_ref=False)
+    if to_close is not None:
+        to_close.close()
+    return slot.client
+
+
+_DEFAULT_GET_CLIENT = get_client
 
 
 def _close_shared_client() -> None:
-    global _SHARED_CLIENT, _SHARED_CLIENT_KEY
+    global _SHARED_SLOT
+    to_close: MakuloreClient | None = None
     with _CLIENT_LOCK:
-        if _SHARED_CLIENT is not None:
-            _SHARED_CLIENT.close()
-            _SHARED_CLIENT = None
-            _SHARED_CLIENT_KEY = None
+        if _SHARED_SLOT is not None:
+            _SHARED_SLOT.retired = True
+            if _SHARED_SLOT.refs == 0:
+                to_close = _SHARED_SLOT.client
+            _SHARED_SLOT = None
+    if to_close is not None:
+        to_close.close()
 
 
 atexit.register(_close_shared_client)
@@ -70,20 +95,24 @@ atexit.register(_close_shared_client)
 
 @contextmanager
 def _tool_client() -> Iterator[MakuloreClient]:
-    _CLIENT_LOCK.acquire()
-    release_lock = True
+    if get_client is not _DEFAULT_GET_CLIENT:
+        with get_client() as client:
+            yield client
+        return
+
+    slot, to_close = _get_or_rotate_slot(acquire_ref=True)
+    if to_close is not None:
+        to_close.close()
     try:
-        client = get_client()
-        if client is _SHARED_CLIENT:
-            yield client
-            return
-        _CLIENT_LOCK.release()
-        release_lock = False
-        with client:
-            yield client
+        yield slot.client
     finally:
-        if release_lock:
-            _CLIENT_LOCK.release()
+        close_retired: MakuloreClient | None = None
+        with _CLIENT_LOCK:
+            slot.refs -= 1
+            if slot.retired and slot.refs == 0:
+                close_retired = slot.client
+        if close_retired is not None:
+            close_retired.close()
 
 
 def _mcp_error_boundary[**P, R](fn: Callable[P, R]) -> Callable[P, R]:

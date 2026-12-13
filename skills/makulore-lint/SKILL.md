@@ -11,8 +11,8 @@ You are auditing and improving the **Makulore** knowledge base on behalf of an e
 
 ### Step 1: Deterministic Tier 1 Scan (`lint_kb` / `makulore lint`)
 Start with a zero-token structural scan across the whole KB, a folder, or a specific Title:
-- MCP: `lint_kb(folder="<optional-folder>", title="<optional-title-ref>", checks=[...], bloated_heading=..., bloated_title=..., stale_days=..., duplicate_similarity=..., limit=200)`
-- *(CLI fallback: `makulore lint [--folder <folder>] [--title <title>] [--check <code>] [--json]`)*
+- MCP: `lint_kb(folder="<optional-folder>", title="<optional-title-ref>", severity="<warning|info>", checks=[...], bloated_heading=..., bloated_title=..., stale_days=..., duplicate_similarity=..., limit=200)`
+- *(CLI fallback: `makulore lint [--folder <folder>] [--title <title>] [--severity <warning|info>] [--check <code>] [--bloated-heading <n>] [--bloated-title <n>] [--stale-days <n>] [--duplicate-similarity <f>] [--limit <n>] [--json]`)*
 
 Inspect `counts_by_severity`, `counts_by_code`, `thresholds`, and `issues`. Common check codes:
 - **Structure:** `missing_title_description`, `empty_title`, `empty_folder`, `bloated_heading`, `bloated_title`, `deep_heading`
@@ -28,7 +28,7 @@ Do **NOT** scan the entire KB if `lint_kb` already pinpoints issues. Load **only
 Check for:
 1. **Contradictions & Stale Facts:** Compare active records under the same heading (or across `linked_titles`). Flag conflicting numbers, versions, dates, or policies — check `stale_record` hits and underlying `get_source(source_uuid=...)` when unsure which source is authoritative.
 2. **Near-Duplicates & Redundant Facts:** Inspect `near_duplicate_records` pairs; decide whether one supersedes/merges cleanly into the other (`status="superseded", superseded_by_uuid=...`) or if both carry distinct facts worth keeping.
-3. **Missing or Broken Wiki Links:** Verify `unlinked_title_mention` candidates (ignore incidental word matches) and `archived_target_link` hits; propose adding or removing entries via `linked_title_ids` (passing the **full updated list** of active Title IDs/paths, taking care not to omit existing desired links!).
+3. **Missing or Broken Wiki Links:** Verify `unlinked_title_mention` candidates (ignore incidental word matches) and `archived_target_link` hits; propose adding or removing entries via `linked_title_ids` (check `get_titles(..., include_inactive=True)` first so any preserved archived links are handled intentionally, since passing `linked_title_ids` replaces **all** links on that record!).
 4. **Taxonomy & Headings:** For `missing_title_description`, draft a concise 1–2 sentence routing description from the Title's records (`admin` only for `update_title`). For `bloated_heading` / `deep_heading`, propose splitting or reorganizing headings.
 5. **Q&A Knowledge Gaps (admin):** Group `ask_knowledge_gap` issues into concrete missing topics/documents the team should ingest next.
 
@@ -40,6 +40,6 @@ Present a clear grouped summary to the user:
 
 ### Step 4: Apply Approved Fixes
 Execute **only** the approved fixes:
-- Record edits, supersedes, archives, heading moves, and `linked_title_ids` updates: `update_record(record_uuid=..., ...)` *(remember `linked_title_ids` replaces the active link list on that record, so include existing kept link IDs alongside newly added ones; check `get_titles` first to verify current `linked_titles`)*.
-- Title descriptions / prompts / metadata (`admin` only): `update_title(title_id=..., ...)`
+- Record edits, supersedes, archives, heading moves, and `linked_title_ids` updates: MCP `update_record(record_uuid=..., ...)` or CLI `makulore records update "<record_uuid>" [--content ...] [--heading <seg>] [--status active|superseded|archived] [--superseded-by <uuid>] [--link <title_ref> | --clear-links] --json` *(remember `linked_title_ids` / `--link` replaces **all** links on that record, including archived links; inspect `get_titles(..., include_inactive=True)` first before modifying links)*.
+- Title descriptions / prompts / metadata (`admin` only): MCP `update_title(title_id=..., ...)` or CLI `makulore titles update "<title_ref>" [--description ...] [--system-prompt ...] --json`
 - Re-run `lint_kb(...)` on the affected scope afterward to confirm the targeted issues are resolved.

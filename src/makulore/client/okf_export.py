@@ -34,7 +34,9 @@ if TYPE_CHECKING:
 OKF_VERSION = "0.3"
 _OKF_RESERVED_STEMS = frozenset({"index", "log"})
 _PLAIN_YAML_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
-_YAML_KEYWORDS = frozenset({"true", "false", "yes", "no", "on", "off", "null", "~"})
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
+_BASED_INT_RE = re.compile(r"^[+-]?0[xXoObB][0-9A-Fa-f_]+$")
+_YAML_KEYWORDS = frozenset({"true", "false", "yes", "no", "on", "off", "null", "~", "y", "n"})
 
 
 class OkfExportResult(BaseModel):
@@ -60,7 +62,18 @@ def _normalize_folder_filter(folder_path: str | None) -> str | None:
     if folder_path is None:
         return None
     parts = [p.strip() for p in folder_path.replace("\\", "/").split("/") if p.strip()]
-    return "/".join(parts) or None
+    safe_parts: list[str] = []
+    for part in parts:
+        if part in {".", ".."}:
+            continue
+        seg = (
+            part.lower()
+            if re.fullmatch(r"[A-Za-z0-9._-]+", part)
+            else re.sub(r"[^a-z0-9._-]+", "-", part.lower()).strip("-.")
+        )
+        if seg and seg not in {".", ".."}:
+            safe_parts.append(seg)
+    return "/".join(safe_parts) or None
 
 
 def _normalize_base_url(base_url: str | None, *, strict: bool = False) -> str | None:
@@ -89,9 +102,15 @@ def _yaml_scalar(value: str) -> str:
         and not value.startswith(("-", "."))
         and lower not in _YAML_KEYWORDS
         and not is_numeric
+        and not _ISO_DATE_RE.match(value)
+        and not _BASED_INT_RE.match(value)
     ):
         return value
     return json.dumps(value, ensure_ascii=False)
+
+
+def _single_line_desc(text: str) -> str:
+    return " ".join(text.split())
 
 
 def _yaml_inline_list(items: Sequence[str]) -> str:
@@ -118,6 +137,13 @@ def _relative_posix_path(from_file: str, to_file: str) -> str:
     return posixpath.relpath(to_file, base_dir)
 
 
+def _sanitize_rel_segment(seg: str, *, fallback: str = "") -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", seg.strip()).strip("-.")
+    if not cleaned or cleaned in {".", ".."}:
+        return fallback
+    return cleaned
+
+
 def _allocate_export_paths(titles: Sequence[TitleDetail]) -> dict[str, str]:
     """Map each Title ID to a unique bundle-relative POSIX `.md` path avoiding OKF reserved names."""
     ordered = sorted(titles, key=lambda t: (t.folder_path, t.slug, t.id))
@@ -125,20 +151,26 @@ def _allocate_export_paths(titles: Sequence[TitleDetail]) -> dict[str, str]:
     mapping: dict[str, str] = {}
 
     for title in ordered:
-        stem = title.slug or "page"
+        stem = _sanitize_rel_segment(title.slug or "page", fallback="page")
         if stem.lower() in _OKF_RESERVED_STEMS:
             stem = f"{stem}-page"
-        folder = title.folder_path.strip("/")
+        raw_parts = title.folder_path.replace("\\", "/").strip("/").split("/")
+        safe_parts = [
+            seg
+            for p in raw_parts
+            if p.strip() and (seg := _sanitize_rel_segment(p))
+        ]
+        folder = "/".join(safe_parts)
         candidate = f"{folder}/{stem}.md" if folder else f"{stem}.md"
-        if candidate in used_paths:
+        if candidate.lower() in used_paths:
             suffix = 2
             while True:
                 alt = f"{folder}/{stem}-{suffix}.md" if folder else f"{stem}-{suffix}.md"
-                if alt not in used_paths:
+                if alt.lower() not in used_paths:
                     candidate = alt
                     break
                 suffix += 1
-        used_paths.add(candidate)
+        used_paths.add(candidate.lower())
         mapping[title.id] = candidate
     return mapping
 
@@ -209,12 +241,12 @@ def _render_okf_record_block(
         f"> Source: {source_ref} | Record `{short_id}` | By `{rec.ingested_by}` on {date_part}"
     )
     active_links = [
-        lt for lt in rec.linked_titles if lt.status == "active" and lt.id in export_paths
+        lt for lt in rec.linked_titles if lt.id in export_paths
     ]
     lines: list[str] = [safe_body, ""]
     if active_links:
         links_md = " · ".join(
-            f"[{_escape_md_link_label(lt.name)}]({_relative_posix_path(current_relpath, export_paths[lt.id])})"
+            f"[{_escape_md_link_label(lt.name)}]({_escape_url(_relative_posix_path(current_relpath, export_paths[lt.id]))})"
             for lt in active_links
         )
         lines.append(f"{meta_line}  ")
@@ -389,9 +421,11 @@ def _render_root_index(
             depth = fp.count("/")
             indent = "  " * depth
             name = fp.rsplit("/", 1)[-1]
-            desc = folder_desc_map.get(fp, "")
+            desc = _single_line_desc(folder_desc_map.get(fp, ""))
             suffix = f" — {desc}" if desc else ""
-            lines.append(f"{indent}- [{_escape_md_link_label(name)}]({fp}/index.md){suffix}")
+            lines.append(
+                f"{indent}- [{_escape_md_link_label(name)}]({_escape_url(f'{fp}/index.md')}){suffix}"
+            )
         lines.append("")
 
     lines.append("## Pages")
@@ -400,9 +434,10 @@ def _render_root_index(
         for title in sorted(titles, key=lambda t: export_paths[t.id]):
             relpath = export_paths[title.id]
             okf_type = title_okf_type(title.folder_path)
-            desc = f" — {title.description}" if title.description else ""
+            clean_desc = _single_line_desc(title.description)
+            desc = f" — {clean_desc}" if clean_desc else ""
             lines.append(
-                f"- [{_escape_md_link_label(title.name)}]({relpath}) (`{okf_type}`){desc}"
+                f"- [{_escape_md_link_label(title.name)}]({_escape_url(relpath)}) (`{okf_type}`){desc}"
             )
     else:
         lines.append("_No pages exported._")
@@ -434,10 +469,10 @@ def _render_folder_index(
         lines.append("")
         for child_fp in direct_children:
             child_name = child_fp.rsplit("/", 1)[-1]
-            child_desc = folder_desc_map.get(child_fp, "")
+            child_desc = _single_line_desc(folder_desc_map.get(child_fp, ""))
             suffix = f" — {child_desc}" if child_desc else ""
             lines.append(
-                f"- [{_escape_md_link_label(child_name)}]({child_name}/index.md){suffix}"
+                f"- [{_escape_md_link_label(child_name)}]({_escape_url(f'{child_name}/index.md')}){suffix}"
             )
         lines.append("")
 
@@ -446,8 +481,11 @@ def _render_folder_index(
         lines.append("")
         for title in sorted(direct_titles, key=lambda t: export_paths[t.id]):
             filename = posixpath.basename(export_paths[title.id])
-            tdesc = f" — {title.description}" if title.description else ""
-            lines.append(f"- [{_escape_md_link_label(title.name)}]({filename}){tdesc}")
+            clean_tdesc = _single_line_desc(title.description)
+            tdesc = f" — {clean_tdesc}" if clean_tdesc else ""
+            lines.append(
+                f"- [{_escape_md_link_label(title.name)}]({_escape_url(filename)}){tdesc}"
+            )
         lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"
@@ -458,15 +496,18 @@ def build_okf_bundle_files(
     folders: Sequence[FolderCatalogItem],
     *,
     bundle_title: str = "Makulore Knowledge Base",
-    bundle_description: str = "",
+    bundle_description: str | None = None,
     exported_at: str | None = None,
     base_url: str | None = None,
 ) -> dict[str, str]:
     """Build a mapping of `bundle_relpath -> utf8_markdown` for an OKF v0.3 bundle."""
     ts = exported_at or _utc_now_iso()
+    base_url = _normalize_base_url(base_url, strict=False)
     folder_desc_map = {f.path.strip("/"): f.description for f in folders if f.path.strip("/")}
-    root_desc = bundle_description or next(
-        (f.description for f in folders if not f.path.strip("/")), ""
+    root_desc = (
+        bundle_description
+        if bundle_description is not None
+        else next((f.description for f in folders if not f.path.strip("/")), "")
     )
 
     export_paths = _allocate_export_paths(titles)
@@ -572,10 +613,10 @@ def export_okf_from_client(
         if bundle_title and bundle_title.strip()
         else (f"Makulore: {norm_folder}" if norm_folder else "Makulore Knowledge Base")
     )
-    bundle_desc = (
+    bundle_desc: str | None = (
         next((f.description for f in folders if f.path == norm_folder), "")
         if norm_folder
-        else ""
+        else None
     )
     files = build_okf_bundle_files(
         details,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -167,12 +168,28 @@ class DecisionClient:
             state_key: state,
             "questions": q_payload,
         }
-        try:
-            resp = self._client.post(self.endpoint, json=body)
-        except httpx.HTTPError as exc:
-            raise DecisionModelError(
-                f"Decision API request failed ({self.provider}): {exc}"
-            ) from exc
+        last_err: DecisionModelError | None = None
+        for attempt in range(3):
+            try:
+                resp = self._client.post(self.endpoint, json=body)
+            except httpx.HTTPError as exc:
+                last_err = DecisionModelError(
+                    f"Decision API request failed ({self.provider}): {exc}"
+                )
+                if attempt < 2:
+                    time.sleep(0.5 * (2**attempt))
+                    continue
+                raise last_err from exc
+
+            if resp.status_code == 429 or resp.status_code >= 500:
+                last_err = DecisionModelError(
+                    f"Decision API HTTP {resp.status_code} ({self.provider}): {resp.text[:300]}"
+                )
+                if attempt < 2:
+                    time.sleep(0.5 * (2**attempt))
+                    continue
+                raise last_err
+            break
 
         if resp.status_code >= 400:
             raise DecisionModelError(
@@ -376,7 +393,7 @@ def triage_ingest_chunks(
             h_path = " > ".join(h.path)
             heading_to_title[h.id] = t.id
             questions[f"h:{h.id}"] = (
-                f"Should facts from this source chunk be filed under heading '{h_path}' in title '{t.full_path}'{t_desc}?"
+                f"Should facts from this source chunk be filed under heading '{h_path}' in title '{t.full_path}'{t_desc}?{f_note}"
             )
 
     if not chunks or not questions:
@@ -474,7 +491,12 @@ def triage_ingest_chunks(
             key=lambda hid: (-best_h_scores[hid], h_order[hid]),
         )[:max_total_headings]
 
-    # Exclude Titles from new-heading list if any chunk already matched an existing heading under that Title
+    kept_hids = set(matched_hids_ordered)
+    covered_title_ids = {
+        heading_to_title[hid] for hid in matched_hids_ordered if hid in heading_to_title
+    }
+
+    # Exclude Titles from new-heading list if any kept heading belongs to that Title
     remaining_new_titles = [
         tid for tid in new_title_ids_ordered if tid not in covered_title_ids
     ]
@@ -485,11 +507,31 @@ def triage_ingest_chunks(
             key=lambda tid: (-best_t_scores[tid], t_order[tid]),
         )[:max_total_titles]
 
+    kept_tids = set(remaining_new_titles)
+    pruned_matches: list[ChunkTriageMatch] = []
+    for cm in chunk_matches:
+        new_hids = [hid for hid in cm.heading_ids if hid in kept_hids]
+        new_tids = [tid for tid in cm.new_heading_title_ids if tid in kept_tids]
+        if not new_hids and not new_tids:
+            skipped_chunk_ids.append(cm.chunk_id)
+            continue
+        allowed_score_keys = {f"h:{hid}" for hid in new_hids} | {f"t:{tid}" for tid in new_tids}
+        pruned_matches.append(
+            ChunkTriageMatch(
+                chunk_id=cm.chunk_id,
+                source_ref=cm.source_ref,
+                locator=cm.locator,
+                heading_ids=new_hids,
+                new_heading_title_ids=new_tids,
+                scores={k: v for k, v in cm.scores.items() if k in allowed_score_keys},
+            )
+        )
+
     return DecisionIngestTriageResult(
         provider=decision_client.provider,
         model=decision_client.model,
         threshold=threshold,
-        chunk_matches=chunk_matches,
+        chunk_matches=pruned_matches,
         skipped_chunk_ids=skipped_chunk_ids,
         matched_heading_ids=matched_hids_ordered,
         matched_title_ids=remaining_new_titles,

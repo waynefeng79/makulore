@@ -2718,3 +2718,284 @@ def test_cli_export_okf_zip_structure_frontmatter_and_links(tmp_path: Path, monk
         assert "[Index](../index-page.md)" in scoped_deep
 
     api_client.close()
+
+
+def test_batch_a_installers_cli_json_records_okf_and_decision_fixes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verify Batch A fixes: skill_install path safety, TOML multiline preservation, CLI JSON/records update, OKF edge cases, and decision triage."""
+    import zipfile
+    from contextlib import contextmanager
+
+    import httpx
+
+    from makulore.client.decision_model import DecisionClient, triage_ingest_chunks
+    from makulore.client.mcp_install import _strip_toml_server_sections
+    from makulore.client.okf_export import _yaml_scalar, build_okf_bundle_files
+    from makulore.client.skill_install import install_skill, resolve_skill_targets
+    from makulore.models import (
+        CommitEntryPayload,
+        CommitRequest,
+        FolderCatalogItem,
+        FolderUpsert,
+        HeadingCatalogResponse,
+        SourceChunk,
+        SourceUrlCreate,
+        TitleOutlineItem,
+        TitleUpdate,
+    )
+
+    # 1. skill_install: relative Path("SKILL.md") resolves parent name; invalid skill_name rejected
+    skill_src_dir = tmp_path / "my-skill"
+    skill_src_dir.mkdir()
+    (skill_src_dir / "SKILL.md").write_text("---\nname: my-skill\ndescription: x\n---\n", encoding="utf-8")
+    monkeypatch.chdir(skill_src_dir)
+    home = tmp_path / "home"
+    inst = install_skill(
+        agents=["claude"],
+        scope="global",
+        force=True,
+        home_dir=home,
+        source_skill_file=Path("SKILL.md"),
+    )
+    assert inst[0].skill == "my-skill"
+    assert (home / ".claude" / "skills" / "my-skill" / "SKILL.md").is_file()
+    for bad in ("", ".", "..", "a/b", "a\\b"):
+        with pytest.raises(ValueError, match="Invalid skill name"):
+            resolve_skill_targets(["claude"], home_dir=home, skill_name=bad)
+
+    # 2. mcp_install: _strip_toml_server_sections preserves unrelated multiline strings with \n\n\n
+    toml_raw = (
+        '[general]\n'
+        'prompt = """Line 1\n\n\nLine 2"""\n\n'
+        '[mcp_servers.makulore]\n'
+        'command = "makulore"\n\n'
+        '[other]\nflag = true\n'
+    )
+    stripped_toml, changed = _strip_toml_server_sections(toml_raw, "makulore")
+    assert changed is True
+    assert 'prompt = """Line 1\n\n\nLine 2"""' in stripped_toml
+    assert "makulore" not in stripped_toml
+    assert "[other]\nflag = true\n" in stripped_toml
+
+    # 3. CLI records update + pure JSON on FORCE_COLOR=1 + OKF edge cases
+    _app, api_client = _make_test_client(tmp_path)
+    api_client.upsert_folder(FolderUpsert(path="", description="Global root desc"))
+    api_client.upsert_folder(FolderUpsert(path="platform", description="Platform root"))
+    api_client.upsert_folder(FolderUpsert(path="platform/auth", description=""))
+    t1 = api_client.create_title(
+        TitleCreate(
+            folder_path="platform/auth",
+            name="Tokens",
+            description="Line one\nLine two",
+        )
+    )
+    t_arch = api_client.create_title(
+        TitleCreate(folder_path="platform/auth", name="Old Auth", description="Deprecated")
+    )
+    src = api_client.register_url_source(
+        SourceUrlCreate(canonical_url="https://example.com/auth", title="Auth")
+    )
+    com = api_client.commit_ingestion(
+        CommitRequest(
+            primary_source_uuid=src.uuid,
+            entries=[
+                CommitEntryPayload(
+                    title_ref=t1.id,
+                    heading_path=["JWT"],
+                    content_md="**JWT**\n\nExpires in 15m.",
+                    source_uuid=src.uuid,
+                    linked_title_refs=[t_arch.id],
+                )
+            ],
+        )
+    )
+    rec = com.created_records[0]
+    api_client.update_title(t_arch.id, TitleUpdate(status="archived"))
+
+    @contextmanager
+    def _fake_client():
+        yield api_client
+
+    monkeypatch.setattr(cli_mod, "_api_client", _fake_client)
+    monkeypatch.setenv("FORCE_COLOR", "1")
+    runner = CliRunner()
+
+    rec_res = runner.invoke(
+        cli_mod.app,
+        ["records", "update", rec.uuid, "--content", "**JWT**\n\nExpires in 10m.", "--json"],
+    )
+    assert rec_res.exit_code == 0, rec_res.output
+    assert json.loads(rec_res.output)["content_md"].endswith("10m.")
+
+    lint_json_res = runner.invoke(cli_mod.app, ["lint", "--json"])
+    assert lint_json_res.exit_code == 0, lint_json_res.output
+    assert "\x1b[" not in lint_json_res.output
+    assert "total_issues" in json.loads(lint_json_res.output)
+
+    # Case-insensitive --folder, --include-archived preserves link to archived target, no root desc leak
+    okf_zip = tmp_path / "case-okf.zip"
+    okf_res = runner.invoke(
+        cli_mod.app,
+        [
+            "export",
+            "okf",
+            "--output",
+            str(okf_zip),
+            "--folder",
+            "Platform/Auth",
+            "--include-archived",
+            "--json",
+        ],
+    )
+    assert okf_res.exit_code == 0, okf_res.output
+    assert "\x1b[" not in okf_res.output
+    assert json.loads(okf_res.output)["titles_exported"] == 2
+    with zipfile.ZipFile(okf_zip, "r") as zf:
+        root_idx = zf.read("index.md").decode("utf-8")
+        assert "Global root desc" not in root_idx
+        assert "Tokens](platform/auth/tokens.md) (`platform`) — Line one Line two" in root_idx
+        assert "platform/auth/old-auth.md" in zf.namelist()
+        assert "status: deprecated\n" in zf.read("platform/auth/old-auth.md").decode("utf-8")
+
+    # Archived target link preserved in bundle when caller provides archived linked_titles
+    from makulore.models import HeadingNode, LinkedTitleItem, RecordSummary, TitleDetail
+
+    archived_target = TitleDetail(
+        id="arch-id",
+        folder_path="platform/auth",
+        slug="old-auth",
+        full_path="platform/auth/old-auth",
+        name="Old Auth",
+        description="Deprecated",
+        system_prompt="",
+        status="archived",
+        created_at="2026-12-01T00:00:00Z",
+        updated_at="2026-12-01T00:00:00Z",
+    )
+    active_with_arch_link = TitleDetail(
+        id="tok-id",
+        folder_path="platform/auth",
+        slug="tokens",
+        full_path="platform/auth/tokens",
+        name="Tokens",
+        description="",
+        system_prompt="",
+        status="active",
+        created_at="2026-12-01T00:00:00Z",
+        updated_at="2026-12-01T00:00:00Z",
+        headings=[
+            HeadingNode(
+                id="h1",
+                title_id="tok-id",
+                name="JWT",
+                path=["JWT"],
+                level=2,
+                created_at="2026-12-01T00:00:00Z",
+                records=[
+                    RecordSummary(
+                        uuid="rec-12345678",
+                        title_id="tok-id",
+                        heading_id="h1",
+                        heading_path=["JWT"],
+                        source_id="src-12345678",
+                        source_title="Auth",
+                        content_md="Body",
+                        linked_titles=[
+                            LinkedTitleItem(
+                                id="arch-id",
+                                full_path="platform/auth/old-auth",
+                                name="Old Auth",
+                                status="archived",
+                            )
+                        ],
+                        ingested_by="alice",
+                        created_at="2026-12-01T00:00:00Z",
+                        updated_at="2026-12-01T00:00:00Z",
+                    )
+                ],
+            )
+        ],
+    )
+    arch_bundle = build_okf_bundle_files([active_with_arch_link, archived_target], [])
+    assert "[Old Auth](old-auth.md)" in arch_bundle["platform/auth/tokens.md"]
+
+    assert _yaml_scalar("2026-04-01") == '"2026-04-01"'
+    assert _yaml_scalar("0x10") == '"0x10"'
+    assert _yaml_scalar("y") == '"y"'
+    empty_scoped_bundle = build_okf_bundle_files(
+        [], [FolderCatalogItem(path="", description="Global root desc")], bundle_description=""
+    )
+    assert "Global root desc" not in empty_scoped_bundle["index.md"]
+
+    # 4. decision_model: retry on 503 + post-cap covered_title_ids
+    attempts = 0
+
+    def _retry_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(503, text="busy")
+        return httpx.Response(200, json={"answers": {"q1": {"noul": 0.9}}})
+
+    monkeypatch.setattr("makulore.client.decision_model.time.sleep", lambda _s: None)
+    dc = DecisionClient(
+        provider="jev",
+        api_key="k",
+        model="m",
+        base_url="https://decision.invalid/v1",
+        transport=httpx.MockTransport(_retry_handler),
+    )
+    assert dc.score_noul("state", {"q1": "yes?"}) == {"q1": 0.9}
+    assert attempts == 2
+    dc.close()
+
+    # Post-cap covered_title_ids: t1 heading h1 on c1 loses cap to t2 heading h2, so c2's t1 match must stay eligible
+    class _PostCapClient:
+        provider = "jev"
+        model = "m"
+
+        def score_noul(self, state: str, _qs: dict[str, str]) -> dict[str, float]:
+            if "(c1," in state:
+                return {"h:h1": 0.5, "h:h2": 0.9}
+            return {"t:t1": 0.7}
+
+    catalog = HeadingCatalogResponse(
+        folders_catalog=[FolderCatalogItem(path="eng", description="Engineering")],
+        titles=[
+            TitleOutlineItem(
+                id="t1",
+                folder_path="eng",
+                slug="a",
+                full_path="eng/a",
+                name="A",
+                headings=[
+                    {"id": "h1", "title_id": "t1", "name": "H1", "path": ["H1"], "level": 2, "record_count": 1}
+                ],
+            ),
+            TitleOutlineItem(
+                id="t2",
+                folder_path="eng",
+                slug="b",
+                full_path="eng/b",
+                name="B",
+                headings=[
+                    {"id": "h2", "title_id": "t2", "name": "H2", "path": ["H2"], "level": 2, "record_count": 1}
+                ],
+            ),
+        ],
+    )
+    triage = triage_ingest_chunks(
+        _PostCapClient(),  # type: ignore[arg-type]
+        [
+            SourceChunk(chunk_id="c1", source_ref="doc", content_md="text1"),
+            SourceChunk(chunk_id="c2", source_ref="doc", content_md="text2"),
+        ],
+        catalog,
+        max_total_headings=1,
+    )
+    assert triage.matched_heading_ids == ["h2"]
+    assert triage.matched_title_ids == ["t1"]
+    assert triage.chunk_matches[0].heading_ids == ["h2"]
+    assert triage.chunk_matches[1].new_heading_title_ids == ["t1"]
+    api_client.close()

@@ -2147,3 +2147,94 @@ def test_lint_kb_chains_severity_scope_conflict_and_unicode(tmp_path: Path) -> N
     # Passing both folder and title raises ValidationError
     with pytest.raises(ValidationError, match="either folder or title"):
         repo.lint_kb(folder_path="eng", title_ref="eng/deploy-guide")
+
+
+def test_archived_immutability_supersedes_status_and_lint_counts_scope(tmp_path: Path) -> None:
+    """Verify archived titles block record edits/deletes, supersedes_uuid requires active records, and lint counts/slugs behave safely."""
+    repo, _ = _setup_repo(tmp_path)
+    t_arch = repo.create_title(TitleCreate(folder_path="eng", name="Legacy", description="Old"))
+    t_go = repo.create_title(TitleCreate(folder_path="", name="Go", description="Go runtime"))
+    t_notes = repo.create_title(TitleCreate(folder_path="eng", name="Notes", description="Notes"))
+
+    src = repo.create_source(
+        source_type="url",
+        title="Ref",
+        canonical_url="https://example.com/ref",
+        ingested_by="alice",
+    )
+    com, _ = repo.commit_ingestion(
+        CommitRequest(
+            primary_source_uuid=src.uuid,
+            entries=[
+                CommitEntryPayload(
+                    title_ref=t_arch.id,
+                    heading_path=["Sec"],
+                    content_md="**Fact**\n\nLegacy item.",
+                    source_uuid=src.uuid,
+                ),
+                CommitEntryPayload(
+                    title_ref=t_notes.id,
+                    heading_path=["General"],
+                    content_md="**Sentence**\n\nPlease go ahead with deployment.",
+                    source_uuid=src.uuid,
+                ),
+            ],
+        ),
+        ingested_by="alice",
+    )
+    arch_rec = com.created_records[0]
+    notes_rec = com.created_records[1]
+
+    # Archiving title blocks update_record and delete_record; archiving a record blocks supersedes_uuid
+    repo.update_title(t_arch.id, TitleUpdate(status="archived"), actor="alice")
+    with pytest.raises(ValidationError, match="archived title"):
+        repo.update_record(arch_rec.uuid, RecordUpdate(content_md="Updated"), actor="alice")
+    with pytest.raises(ValidationError, match="archived title"):
+        repo.delete_record(arch_rec.uuid, actor="alice")
+
+    repo.update_record(notes_rec.uuid, RecordUpdate(status="archived"), actor="alice")
+    plan_report = repo.validate_plan(
+        IngestionPlan(
+            source=IngestionSourceSpec(
+                source_type="url",
+                title="Ref",
+                canonical_url="https://example.com/ref",
+            ),
+            entries=[
+                IngestionPlanEntry(
+                    title_ref=t_go.id,
+                    heading_path=["H"],
+                    content_md="Newer fact",
+                    supersedes_uuid=notes_rec.uuid,
+                )
+            ],
+        )
+    )
+    assert plan_report.valid is False
+    assert "not active" in (plan_report.entries[0].error or "")
+    with pytest.raises(ConflictError, match="not active"):
+        repo.commit_ingestion(
+            CommitRequest(
+                primary_source_uuid=src.uuid,
+                entries=[
+                    CommitEntryPayload(
+                        title_ref=t_go.id,
+                        heading_path=["H"],
+                        content_md="Newer fact",
+                        source_uuid=src.uuid,
+                        supersedes_uuid=notes_rec.uuid,
+                    )
+                ],
+            ),
+            ingested_by="alice",
+        )
+
+    # Restore active record containing "go" — short root slug "go" must NOT trigger unlinked_title_mention
+    repo.update_record(notes_rec.uuid, RecordUpdate(status="active"), actor="alice")
+    mention_report = repo.lint_kb(checks=["unlinked_title_mention"])
+    assert all(iss.metadata.get("target_title_id") != t_go.id for iss in mention_report.issues)
+
+    # counts_by_code matches filtered severity when severity="info"
+    info_report = repo.lint_kb(severity="info")
+    assert set(info_report.counts_by_code) == {iss.code for iss in info_report.issues}
+    assert sum(info_report.counts_by_code.values()) == info_report.total_issues

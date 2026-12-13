@@ -371,6 +371,20 @@ def _scan_toml_line_state(
     return multiline_delim, bracket_depth
 
 
+def _trim_join_blank_lines(
+    kept: list[str], trailing: list[str] | None = None
+) -> None:
+    """Normalize blank lines only at a stripped-section join boundary."""
+    while kept and not kept[-1].strip():
+        kept.pop()
+    rest = list(trailing or ())
+    while rest and not rest[0].strip():
+        rest.pop(0)
+    if kept and rest:
+        kept.append("\n")
+    kept.extend(rest)
+
+
 def _strip_toml_server_sections(raw: str, server_name: str) -> tuple[str, bool]:
     """Remove `[mcp_servers.<name>]`, subtables, and `[[mcp_servers.<name>.*]]` sections safely."""
     lines = raw.splitlines(keepends=True)
@@ -378,6 +392,7 @@ def _strip_toml_server_sections(raw: str, server_name: str) -> tuple[str, bool]:
     pending_comments: list[str] = []
     skipping = False
     removed_any = False
+    just_exited_skip = False
     multiline_delim: str | None = None
     bracket_depth = 0
 
@@ -394,13 +409,15 @@ def _strip_toml_server_sections(raw: str, server_name: str) -> tuple[str, bool]:
                 if is_target:
                     skipping = True
                     removed_any = True
+                    just_exited_skip = False
                     pending_comments.clear()
                     multiline_delim, bracket_depth = _scan_toml_line_state(
                         line, multiline_delim, bracket_depth
                     )
                     continue
-                if skipping and pending_comments:
-                    kept.extend(pending_comments)
+                if skipping:
+                    _trim_join_blank_lines(kept, pending_comments)
+                    just_exited_skip = not pending_comments
                 pending_comments.clear()
                 skipping = False
             elif skipping:
@@ -411,6 +428,14 @@ def _strip_toml_server_sections(raw: str, server_name: str) -> tuple[str, bool]:
                     pending_comments.clear()
 
         if not skipping:
+            if just_exited_skip and not line.strip():
+                multiline_delim, bracket_depth = _scan_toml_line_state(
+                    line, multiline_delim, bracket_depth
+                )
+                continue
+            if just_exited_skip and kept:
+                kept.append("\n")
+            just_exited_skip = False
             kept.append(line)
 
         multiline_delim, bracket_depth = _scan_toml_line_state(
@@ -420,8 +445,10 @@ def _strip_toml_server_sections(raw: str, server_name: str) -> tuple[str, bool]:
     if not removed_any:
         return raw, False
 
+    if skipping:
+        _trim_join_blank_lines(kept)
+
     new_text = "".join(kept)
-    new_text = re.sub(r"\n{3,}", "\n\n", new_text).lstrip("\n")
     if new_text and not new_text.endswith("\n"):
         new_text += "\n"
     return new_text, True

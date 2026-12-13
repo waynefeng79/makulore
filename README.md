@@ -31,7 +31,7 @@ docker compose logs makulore   # shows generated admin credentials if left blank
 
 ## Quickstart: Dedicated Team Server (Docker)
 
-1. Copy `.env.example` to `.env` and set strong `MAKULORE_ADMIN_PASSWORD`, `MAKULORE_ADMIN_TOKEN`, `MAKULORE_SECRET_KEY`, and `MAKULORE_AUTH_MODE=token` (with `MAKULORE_BIND_HOST=127.0.0.1` behind Caddy/Nginx HTTPS).
+1. Copy `.env.example` to `.env` and set strong `MAKULORE_ADMIN_PASSWORD`, `MAKULORE_ADMIN_TOKEN`, `MAKULORE_SECRET_KEY`, and `MAKULORE_AUTH_MODE=token` (with `MAKULORE_BIND_HOST=127.0.0.1` and `MAKULORE_TRUST_PROXY_HEADERS=true` behind Caddy/Nginx HTTPS).
 2. Start the server:
    ```bash
    docker compose up --build -d
