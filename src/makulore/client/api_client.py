@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, TypeVar
@@ -51,6 +49,7 @@ from makulore.models import (
     UserUpdate,
     ValidationReport,
 )
+from makulore.utils import atomic_temp_path
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
 
@@ -323,11 +322,10 @@ class MakuloreClient:
 
     def download_source(self, source_uuid: str, dest_path: Path) -> Path:
         encoded = self._encode_single_id(source_uuid, "source UUID")
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(prefix=".dl_", dir=str(dest_path.parent))
         try:
             with (
-                os.fdopen(fd, "wb") as handle,
+                atomic_temp_path(dest_path, prefix=".dl_", suffix=".tmp") as tmp_path,
+                tmp_path.open("wb") as handle,
                 self._client.stream(
                     "GET",
                     f"/api/v1/sources/{encoded}/raw",
@@ -339,15 +337,8 @@ class MakuloreClient:
                     self._raise_for_response(resp)
                 for chunk in resp.iter_bytes(65536):
                     handle.write(chunk)
-            os.replace(tmp_name, dest_path)
         except httpx.HTTPError as exc:
-            if os.path.exists(tmp_name):
-                os.unlink(tmp_name)
             raise MakuloreAPIError(0, str(exc)) from exc
-        except BaseException:
-            if os.path.exists(tmp_name):
-                os.unlink(tmp_name)
-            raise
         return dest_path
 
     def validate_plan(self, plan: IngestionPlan) -> ValidationReport:

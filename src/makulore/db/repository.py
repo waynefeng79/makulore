@@ -16,7 +16,12 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 from urllib.parse import quote
 
-from makulore.db.database import _SEARCH_INDEX_FTS_DDL, Database, is_legacy_fts_schema
+from makulore.db.database import (
+    _SEARCH_INDEX_FTS_DDL,
+    CURRENT_SCHEMA_VERSION,
+    Database,
+    is_legacy_fts_schema,
+)
 from makulore.models import (
     ALL_LINT_CHECKS,
     AskHydratedHeading,
@@ -1943,13 +1948,28 @@ class MakuloreRepository:
             assert updated_row is not None
             return self._build_title_detail(conn, updated_row), old_relpath
 
-    def delete_title(self, title_id: str) -> str:
+    def delete_title_with_refs(self, title_id: str) -> tuple[str, set[str]]:
+        """Delete a title atomically and return `(markdown_relpath, referencing_title_ids)`."""
         with self.db.connection() as conn:
             row = self._resolve_title_row(conn, title_id)
             if row is None:
                 raise NotFoundError(f"Title {title_id!r} not found")
             tid = str(row["id"])
             relpath = title_markdown_relpath(row["folder_path"], row["slug"])
+            ref_rows = conn.execute(
+                """
+                SELECT DISTINCT r.title_id
+                FROM record_links rl
+                JOIN records r ON r.uuid = rl.record_uuid
+                JOIN titles t ON t.id = r.title_id
+                WHERE rl.target_title_id = ?
+                  AND r.status = 'active'
+                  AND t.status = 'active'
+                  AND r.title_id != ?
+                """,
+                (tid, tid),
+            ).fetchall()
+            referencing_title_ids = {str(r["title_id"]) for r in ref_rows}
             # Preserve historical curation events for records that were previously moved to other titles
             conn.execute(
                 """
@@ -1966,7 +1986,11 @@ class MakuloreRepository:
             )
             self._fts_delete_title(conn, tid)
             conn.execute("DELETE FROM titles WHERE id = ?", (tid,))
-            return relpath
+            return relpath, referencing_title_ids
+
+    def delete_title(self, title_id: str) -> str:
+        relpath, _ = self.delete_title_with_refs(title_id)
+        return relpath
 
     def _find_heading_child(
         self,
@@ -3860,6 +3884,40 @@ class MakuloreRepository:
             (entity_type, entity_id, title_id, int(cur.lastrowid)),
         )
 
+    def _fts_insert_record_only(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        record_uuid: str,
+        title_id: str,
+        heading_path: str,
+        body: str,
+        metadata: str,
+    ) -> None:
+        cur = conn.execute(
+            """
+            INSERT INTO records_fts (record_uuid, title_id, heading_path, body, metadata)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (record_uuid, title_id, heading_path, body, metadata),
+        )
+        conn.execute(
+            """
+            INSERT INTO records_fts_map (record_uuid, title_id, fts_rowid)
+            VALUES (?, ?, ?)
+            """,
+            (record_uuid, title_id, int(cur.lastrowid)),
+        )
+
+    def _fts_delete_record_only(self, conn: sqlite3.Connection, record_uuid: str) -> None:
+        rec_row = conn.execute(
+            "SELECT fts_rowid FROM records_fts_map WHERE record_uuid = ?",
+            (record_uuid,),
+        ).fetchone()
+        if rec_row is not None:
+            conn.execute("DELETE FROM records_fts WHERE rowid = ?", (int(rec_row["fts_rowid"]),))
+            conn.execute("DELETE FROM records_fts_map WHERE record_uuid = ?", (record_uuid,))
+
     def _fts_delete_entity(self, conn: sqlite3.Connection, entity_type: str, entity_id: str) -> None:
         row = conn.execute(
             "SELECT fts_rowid FROM search_index_map WHERE entity_type = ? AND entity_id = ?",
@@ -3871,6 +3929,8 @@ class MakuloreRepository:
                 "DELETE FROM search_index_map WHERE entity_type = ? AND entity_id = ?",
                 (entity_type, entity_id),
             )
+        if entity_type == "record":
+            self._fts_delete_record_only(conn, entity_id)
 
     def _fts_delete_title(self, conn: sqlite3.Connection, title_id: str) -> None:
         rows = conn.execute(
@@ -3883,6 +3943,16 @@ class MakuloreRepository:
                 [(int(r["fts_rowid"]),) for r in rows],
             )
             conn.execute("DELETE FROM search_index_map WHERE title_id = ?", (title_id,))
+        rec_rows = conn.execute(
+            "SELECT fts_rowid FROM records_fts_map WHERE title_id = ?",
+            (title_id,),
+        ).fetchall()
+        if rec_rows:
+            conn.executemany(
+                "DELETE FROM records_fts WHERE rowid = ?",
+                [(int(r["fts_rowid"]),) for r in rec_rows],
+            )
+            conn.execute("DELETE FROM records_fts_map WHERE title_id = ?", (title_id,))
 
     def _fts_upsert_title(self, conn: sqlite3.Connection, title_id: str) -> None:
         self._fts_delete_entity(conn, "title", title_id)
@@ -3921,14 +3991,25 @@ class MakuloreRepository:
         if row is None:
             return
         h_path = " > ".join(self._compute_heading_path(conn, row["heading_id"]))
+        tid = str(row["title_id"])
+        body = str(row["content_md"])
+        meta = _format_record_fts_meta(row)
         self._fts_insert_mapped(
             conn,
             entity_type="record",
             entity_id=record_uuid,
-            title_id=str(row["title_id"]),
+            title_id=tid,
             heading_path=h_path,
-            body=str(row["content_md"]),
-            metadata=_format_record_fts_meta(row),
+            body=body,
+            metadata=meta,
+        )
+        self._fts_insert_record_only(
+            conn,
+            record_uuid=record_uuid,
+            title_id=tid,
+            heading_path=h_path,
+            body=body,
+            metadata=meta,
         )
 
     def _fts_upsert_source(self, conn: sqlite3.Connection, source_uuid: str) -> None:
@@ -4019,8 +4100,10 @@ class MakuloreRepository:
             else:
                 conn.execute("DELETE FROM search_index")
             conn.execute("DELETE FROM search_index_map")
-            self.db.fts_needs_rebuild = False
+            conn.execute("DELETE FROM records_fts")
+            conn.execute("DELETE FROM records_fts_map")
             map_rows: list[tuple[str, str, str, int]] = []
+            rec_map_rows: list[tuple[str, str, int]] = []
 
             def insert_fts(
                 entity_type: str,
@@ -4042,7 +4125,7 @@ class MakuloreRepository:
             title_names: dict[str, str] = {}
             for t in conn.execute(
                 "SELECT id, folder_path, slug, name, description, system_prompt FROM titles WHERE status = 'active'"
-            ).fetchall():
+            ):
                 tid = str(t["id"])
                 title_names[tid] = str(t["name"])
                 body, meta = _format_title_fts(
@@ -4050,12 +4133,11 @@ class MakuloreRepository:
                 )
                 insert_fts("title", tid, tid, "", body, meta)
 
-            h_rows = conn.execute(
-                "SELECT id, title_id, parent_heading_id, name FROM headings"
-            ).fetchall()
             heading_title_by_id: dict[str, str] = {}
             heading_parent_name: dict[str, tuple[str | None, str]] = {}
-            for h in h_rows:
+            for h in conn.execute(
+                "SELECT id, title_id, parent_heading_id, name FROM headings"
+            ):
                 hid = str(h["id"])
                 heading_title_by_id[hid] = str(h["title_id"])
                 heading_parent_name[hid] = (
@@ -4077,17 +4159,23 @@ class MakuloreRepository:
                 JOIN titles t ON t.id = r.title_id
                 WHERE r.status = 'active' AND t.status = 'active'
                 """
-            ).fetchall():
+            ):
+                ruuid = str(rr["uuid"])
+                rtid = str(rr["title_id"])
                 hid = str(rr["heading_id"])
+                hpath = hpath_joined.get(hid, "")
+                body = str(rr["content_md"])
+                meta = _format_record_fts_meta(rr)
                 leaf_hids.add(hid)
-                insert_fts(
-                    "record",
-                    str(rr["uuid"]),
-                    str(rr["title_id"]),
-                    hpath_joined.get(hid, ""),
-                    str(rr["content_md"]),
-                    _format_record_fts_meta(rr),
+                insert_fts("record", ruuid, rtid, hpath, body, meta)
+                rec_cur = conn.execute(
+                    """
+                    INSERT INTO records_fts (record_uuid, title_id, heading_path, body, metadata)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (ruuid, rtid, hpath, body, meta),
                 )
+                rec_map_rows.append((ruuid, rtid, int(rec_cur.lastrowid)))
 
             active_heading_ids = _collect_heading_ancestors(
                 {hid: pid for hid, (pid, _) in heading_parent_name.items()},
@@ -4109,7 +4197,7 @@ class MakuloreRepository:
                 SELECT uuid, title, original_filename, canonical_url, ingested_by, metadata_json, parsed_markdown
                 FROM sources
                 """
-            ).fetchall():
+            ):
                 insert_fts(
                     "source",
                     str(sr["uuid"]),
@@ -4127,6 +4215,16 @@ class MakuloreRepository:
                     """,
                     map_rows,
                 )
+            if rec_map_rows:
+                conn.executemany(
+                    """
+                    INSERT INTO records_fts_map (record_uuid, title_id, fts_rowid)
+                    VALUES (?, ?, ?)
+                    """,
+                    rec_map_rows,
+                )
+            conn.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION}")
+        self.db.fts_needs_rebuild = False
 
     def search(
         self,
@@ -4381,24 +4479,23 @@ class MakuloreRepository:
         limit: int,
         include_snippet: bool = False,
     ) -> list[tuple[str, str]]:
-        """Run exact-token single-pass OR BM25 record search for Q&A."""
+        """Run exact-token single-pass OR BM25 record search for Q&A on dedicated records_fts."""
         fts_expr = _build_ask_fts_query(raw_query)
         if not fts_expr:
             return []
         snip_expr = (
-            "snippet(search_index, 4, '', '', '...', 18) AS snip,"
+            "snippet(records_fts, 3, '', '', '...', 18) AS snip,"
             if include_snippet
             else "'' AS snip,"
         )
         try:
             rows = conn.execute(
                 f"""
-                SELECT entity_id,
+                SELECT record_uuid,
                        {snip_expr}
-                       bm25(search_index, 0.0, 0.0, 0.0, 1.5, 1.0, 0.5) AS rank
-                FROM search_index
-                WHERE search_index MATCH ?
-                  AND entity_type = 'record'
+                       bm25(records_fts, 0.0, 0.0, 1.5, 1.0, 0.5) AS rank
+                FROM records_fts
+                WHERE records_fts MATCH ?
                 ORDER BY rank ASC
                 LIMIT ?
                 """,
@@ -4408,7 +4505,7 @@ class MakuloreRepository:
             return []
         return [
             (
-                str(r["entity_id"]),
+                str(r["record_uuid"]),
                 _preview_snippet(str(r["snip"] or ""), max_len=140)
                 if include_snippet
                 else "",
@@ -4454,6 +4551,31 @@ class MakuloreRepository:
             step2_record_count=len(s2_recs),
             has_answer=bool(answer_md.strip()),
             cited_record_count=len(cited),
+            feedback=row["feedback"],
+            feedback_note=str(row["feedback_note"] or ""),
+            feedback_at=row["feedback_at"],
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+    @staticmethod
+    def _row_to_ask_trace_summary_projected(row: sqlite3.Row) -> AskTraceSummary:
+        return AskTraceSummary(
+            id=str(row["id"]),
+            question=str(row["question"]),
+            asked_by=str(row["asked_by"]),
+            step1_heading_quota=int(row["step1_heading_quota"]),
+            step1_record_hit_quota=int(row["step1_record_hit_quota"]),
+            step1_title_count=int(row["step1_title_count"] or 0),
+            step1_heading_count=int(row["step1_heading_count"] or 0),
+            step1_bm25_hit_count=int(row["step1_bm25_hit_count"] or 0),
+            step2_selected_heading_count=int(row["step2_selected_heading_count"] or 0),
+            step2_selected_title_count=int(row["step2_selected_title_count"] or 0),
+            step2_query_count=int(row["step2_query_count"] or 0),
+            step2_record_quota=int(row["step2_record_quota"]),
+            step2_record_count=int(row["step2_record_count"] or 0),
+            has_answer=bool(row["has_answer"]),
+            cited_record_count=int(row["cited_record_count"] or 0),
             feedback=row["feedback"],
             feedback_note=str(row["feedback_note"] or ""),
             feedback_at=row["feedback_at"],
@@ -5247,14 +5369,42 @@ class MakuloreRepository:
         with self.db.readonly() as conn:
             rows = conn.execute(
                 f"""
-                SELECT * FROM ask_traces
+                SELECT id,
+                       question,
+                       asked_by,
+                       step1_heading_quota,
+                       step1_record_hit_quota,
+                       CASE WHEN json_valid(step1_title_ids_json) AND json_type(step1_title_ids_json) = 'array'
+                            THEN json_array_length(step1_title_ids_json) ELSE 0 END AS step1_title_count,
+                       CASE WHEN json_valid(step1_heading_ids_json) AND json_type(step1_heading_ids_json) = 'array'
+                            THEN json_array_length(step1_heading_ids_json) ELSE 0 END AS step1_heading_count,
+                       CASE WHEN json_valid(step1_bm25_record_uuids_json) AND json_type(step1_bm25_record_uuids_json) = 'array'
+                            THEN json_array_length(step1_bm25_record_uuids_json) ELSE 0 END AS step1_bm25_hit_count,
+                       CASE WHEN json_valid(step2_selected_heading_ids_json) AND json_type(step2_selected_heading_ids_json) = 'array'
+                            THEN json_array_length(step2_selected_heading_ids_json) ELSE 0 END AS step2_selected_heading_count,
+                       CASE WHEN json_valid(step2_selected_title_ids_json) AND json_type(step2_selected_title_ids_json) = 'array'
+                            THEN json_array_length(step2_selected_title_ids_json) ELSE 0 END AS step2_selected_title_count,
+                       CASE WHEN json_valid(step2_queries_json) AND json_type(step2_queries_json) = 'array'
+                            THEN json_array_length(step2_queries_json) ELSE 0 END AS step2_query_count,
+                       step2_record_quota,
+                       CASE WHEN json_valid(step2_record_uuids_json) AND json_type(step2_record_uuids_json) = 'array'
+                            THEN json_array_length(step2_record_uuids_json) ELSE 0 END AS step2_record_count,
+                       CASE WHEN TRIM(COALESCE(answer_md, '')) != '' THEN 1 ELSE 0 END AS has_answer,
+                       CASE WHEN json_valid(cited_record_uuids_json) AND json_type(cited_record_uuids_json) = 'array'
+                            THEN json_array_length(cited_record_uuids_json) ELSE 0 END AS cited_record_count,
+                       feedback,
+                       feedback_note,
+                       feedback_at,
+                       created_at,
+                       updated_at
+                FROM ask_traces
                 {where_sql}
                 ORDER BY created_at DESC, rowid DESC
                 LIMIT ? OFFSET ?
                 """,
                 tuple(params),
             ).fetchall()
-        return [self._row_to_ask_trace_summary(r) for r in rows]
+        return [self._row_to_ask_trace_summary_projected(r) for r in rows]
 
     def get_ask_trace(self, ask_id: str) -> AskTraceDetail:
         """Return an AskTraceDetail with live-hydrated Title, Heading, and Record details."""
@@ -5767,6 +5917,14 @@ class MakuloreRepository:
 
             # 3. empty_folder
             if "empty_folder" in enabled_checks and scoped_title is None:
+                non_empty_folders: set[str] = set()
+                for tr in all_active_title_rows:
+                    fp_raw = str(tr["folder_path"]).strip("/")
+                    if not fp_raw:
+                        continue
+                    parts = fp_raw.split("/")
+                    for idx in range(1, len(parts) + 1):
+                        non_empty_folders.add("/".join(parts[:idx]))
                 folder_rows = conn.execute(
                     "SELECT path FROM folders WHERE path != '' ORDER BY path ASC"
                 ).fetchall()
@@ -5776,7 +5934,7 @@ class MakuloreRepository:
                         fp == scoped_folder or fp.startswith(f"{scoped_folder}/")
                     ):
                         continue
-                    if self._count_folder_titles(conn, fp, active_only=True) == 0:
+                    if fp not in non_empty_folders:
                         add_issue(
                             "empty_folder",
                             "structure",

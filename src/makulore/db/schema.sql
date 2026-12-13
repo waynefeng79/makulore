@@ -132,6 +132,23 @@ CREATE TABLE IF NOT EXISTS search_index_map (
 
 CREATE INDEX IF NOT EXISTS idx_search_index_map_title_id ON search_index_map(title_id);
 
+CREATE VIRTUAL TABLE IF NOT EXISTS records_fts USING fts5(
+    record_uuid UNINDEXED,
+    title_id UNINDEXED,
+    heading_path,
+    body,
+    metadata,
+    tokenize = 'unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS records_fts_map (
+    record_uuid TEXT PRIMARY KEY,
+    title_id TEXT NOT NULL,
+    fts_rowid INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_records_fts_map_title ON records_fts_map(title_id);
+
 CREATE TABLE IF NOT EXISTS curation_events (
     id TEXT PRIMARY KEY,
     title_id TEXT REFERENCES titles(id) ON DELETE CASCADE,

@@ -2238,3 +2238,144 @@ def test_archived_immutability_supersedes_status_and_lint_counts_scope(tmp_path:
     info_report = repo.lint_kb(severity="info")
     assert set(info_report.counts_by_code) == {iss.code for iss in info_report.issues}
     assert sum(info_report.counts_by_code.values()) == info_report.total_issues
+
+
+def test_batch_c_fts_isolation_version_migration_sync_and_perf(tmp_path: Path) -> None:
+    """Verify Batch C: records_fts isolation, user_version migration, sync races, delete_title_with_refs, and query opts."""
+    from makulore.db.database import CURRENT_SCHEMA_VERSION
+
+    # 1. Fresh DB gets CURRENT_SCHEMA_VERSION immediately without redundant rebuild flag
+    db_path = tmp_path / "batch_c.sqlite3"
+    db = Database(db_path)
+    db.initialize()
+    assert db.fts_needs_rebuild is False
+    with db.readonly() as conn:
+        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == CURRENT_SCHEMA_VERSION
+
+    repo = MakuloreRepository(db)
+    sync = MarkdownSyncManager(tmp_path / "kb")
+
+    repo.upsert_folder(FolderUpsert(path="eng/backend", description="Backend"))
+    repo.upsert_folder(FolderUpsert(path="eng/empty", description="Truly empty"))
+    t_main = repo.create_title(
+        TitleCreate(folder_path="eng/backend", name="API Auth", description="Auth details")
+    )
+    t_target = repo.create_title(
+        TitleCreate(folder_path="eng/backend", name="Token Store", description="Storage")
+    )
+
+    # Create a source with huge repeated noise in parsed_markdown, while the extracted record only talks about tokens
+    noisy_source = repo.create_source(
+        source_type="url",
+        title="Noisy Spec",
+        canonical_url="https://example.com/noisy-spec",
+        parsed_markdown=("quantumflux " * 500) + "\nRelevant paragraph.",
+        ingested_by="alice",
+    )
+    com, _ = repo.commit_ingestion(
+        CommitRequest(
+            primary_source_uuid=noisy_source.uuid,
+            entries=[
+                CommitEntryPayload(
+                    title_ref=t_main.id,
+                    heading_path=["Overview"],
+                    content_md="**Token Rule**\n\nAccess tokens expire in 60 minutes.",
+                    source_uuid=noisy_source.uuid,
+                    linked_title_refs=[t_target.id],
+                )
+            ],
+        ),
+        ingested_by="alice",
+    )
+    rec_uuid = com.created_records[0].uuid
+    sync.sync_titles(repo, {t_main.id, t_target.id})
+
+    # 2. records_fts isolates Q&A from sources.parsed_markdown, while search_index still indexes sources
+    with db.readonly() as conn:
+        assert repo._run_ask_fts_query(conn, "quantumflux", limit=10) == []
+        hits = repo._run_ask_fts_query(conn, "tokens expire", limit=10, include_snippet=True)
+        assert len(hits) == 1 and hits[0][0] == rec_uuid and "expire" in hits[0][1].lower()
+    assert any(h.entity_type == "source" for h in repo.search("quantumflux"))
+
+    # 3. Simulate pre-v2 DB needing backfill: reset user_version=0 and wipe records_fts*
+    with db.connection() as conn:
+        conn.execute("DELETE FROM records_fts")
+        conn.execute("DELETE FROM records_fts_map")
+        conn.execute("PRAGMA user_version = 0")
+
+    db_reopened = Database(db_path)
+    db_reopened.initialize()
+    assert db_reopened.fts_needs_rebuild is True
+    # Before rebuild_fts() runs, user_version must stay 0 so crash recovery remains intact
+    with db_reopened.readonly() as conn:
+        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 0
+
+    repo2 = MakuloreRepository(db_reopened)
+    repo2.rebuild_fts()
+    assert db_reopened.fts_needs_rebuild is False
+    with db_reopened.readonly() as conn:
+        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == CURRENT_SCHEMA_VERSION
+        hits_after = repo2._run_ask_fts_query(conn, "tokens", limit=10)
+        assert [h[0] for h in hits_after] == [rec_uuid]
+
+    # 4. read_title_markdown heals stale disk file; apply_title_update(..., repo=repo2) writes fresh DB state
+    stale_snapshot = repo2.get_title_by_ref(t_main.id)
+    updated_detail, _ = repo2.update_title(
+        t_main.id,
+        TitleUpdate(description="Updated fresh description"),
+        actor="alice",
+    )
+    disk_path = tmp_path / "kb" / "eng" / "backend" / "api-auth.md"
+    disk_path.write_text("# Stale Disk File\n", encoding="utf-8")
+    healed_md = sync.read_title_markdown(updated_detail)
+    assert "Updated fresh description" in healed_md
+    assert "Updated fresh description" in disk_path.read_text(encoding="utf-8")
+
+    disk_path.write_text("# Corrupted\n", encoding="utf-8")
+    sync.apply_title_update(stale_snapshot, repo=repo2)
+    assert "Updated fresh description" in disk_path.read_text(encoding="utf-8")
+
+    # 5. lint_kb empty_folder does not flag parent 'eng' when 'eng/backend' has active titles, but flags 'eng/empty'
+    empty_report = repo2.lint_kb(checks=["empty_folder"])
+    flagged_folders = {iss.folder_path for iss in empty_report.issues}
+    assert "eng" not in flagged_folders
+    assert "eng/backend" not in flagged_folders
+    assert "eng/empty" in flagged_folders
+
+    # 6. list_ask_traces projected counts match get_ask_trace exactly
+    from makulore.models import AskRetrieveRequest, AskTraceSummary
+
+    prep = repo2.ask_prepare("When do access tokens expire?", asked_by="alice")
+    main_title_cat = next(t for t in prep.titles if t.id == t_main.id)
+    ret = repo2.ask_retrieve(
+        AskRetrieveRequest(
+            ask_id=prep.ask_id,
+            heading_ids=[main_title_cat.headings[0].id],
+            queries=["expire"],
+        ),
+        actor="alice",
+    )
+    assert len(ret.records) == 1
+    repo2.update_ask_trace(
+        prep.ask_id,
+        AskTraceUpdate(answer_md="60 minutes.", cited_record_uuids=[rec_uuid]),
+        actor="alice",
+    )
+    listed = repo2.list_ask_traces(limit=10)
+    full_trace = repo2.get_ask_trace(prep.ask_id)
+    assert len(listed) == 1
+    expected_summary = AskTraceSummary.model_validate(
+        {k: getattr(full_trace, k) for k in AskTraceSummary.model_fields}
+    )
+    assert listed[0] == expected_summary
+    assert listed[0].has_answer is True
+    assert listed[0].step2_query_count == 1
+    assert listed[0].cited_record_count == 1
+
+    # 7. delete_title_with_refs atomically collects referencing title IDs before CASCADE delete
+    relpath, ref_ids = repo2.delete_title_with_refs(t_target.id)
+    assert relpath == "eng/backend/token-store.md"
+    assert ref_ids == {t_main.id}
+    sync.delete_title_file(relpath)
+    sync.sync_titles(repo2, ref_ids)
+    assert "Token Store" not in disk_path.read_text(encoding="utf-8")

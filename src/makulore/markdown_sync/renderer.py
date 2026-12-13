@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import html
-import os
 import re
-import tempfile
 import threading
 from pathlib import Path
 
@@ -13,6 +11,16 @@ from markdown_it import MarkdownIt
 
 from makulore.db.repository import MakuloreRepository, NotFoundError
 from makulore.models import HeadingNode, RecordSummary, TitleDetail
+from makulore.utils import (
+    atomic_write_text,
+    close_unclosed_fences,
+    escape_md_link_label,
+    escape_md_url,
+)
+
+# Backward-compatible aliases kept for callers/tests importing from renderer.
+_close_unclosed_fences = close_unclosed_fences
+_escape_md_link_label = escape_md_link_label
 
 _MD_RENDERER = (
     MarkdownIt("commonmark", {"html": False, "linkify": True, "typographer": False})
@@ -37,22 +45,11 @@ def is_safe_http_url(url: str) -> bool:
     return lower.startswith("http://") or lower.startswith("https://")
 
 
-def _escape_md_link_label(text: str) -> str:
-    return text.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
-
-
 def _format_source_link(rec: RecordSummary) -> str:
     label = rec.source_title or rec.source_filename or rec.source_url or rec.source_id[:8]
-    safe_label = _escape_md_link_label(label)
+    safe_label = escape_md_link_label(label)
     if rec.source_type == "url" and rec.source_url and is_safe_http_url(rec.source_url):
-        safe_url = (
-            rec.source_url.strip()
-            .replace(" ", "%20")
-            .replace("<", "%3C")
-            .replace(">", "%3E")
-            .replace("(", "%28")
-            .replace(")", "%29")
-        )
+        safe_url = escape_md_url(rec.source_url)
         link = f"[{safe_label}]({safe_url}) ([source](/sources/{rec.source_id}))"
     else:
         link = f"[{safe_label}](/sources/{rec.source_id})"
@@ -61,32 +58,11 @@ def _format_source_link(rec: RecordSummary) -> str:
     return link
 
 
-def _close_unclosed_fences(md_text: str) -> str:
-    """Close an unclosed fenced code block so record metadata stays outside the fence."""
-    open_fence: tuple[str, int] | None = None
-    for line in md_text.splitlines():
-        m = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
-        if not m:
-            continue
-        marker_char = m.group(1)[0]
-        marker_len = len(m.group(1))
-        rest = m.group(2)
-        if open_fence is None:
-            if marker_char == "`" and "`" in rest:
-                continue
-            open_fence = (marker_char, marker_len)
-        elif marker_char == open_fence[0] and marker_len >= open_fence[1] and not rest.strip():
-            open_fence = None
-    if open_fence is not None:
-        return md_text.rstrip() + "\n" + (open_fence[0] * open_fence[1])
-    return md_text
-
-
 def _render_record_block(rec: RecordSummary) -> list[str]:
     short_id = rec.uuid[:8]
     date_part = rec.created_at[:10] if rec.created_at else ""
     source_link = _format_source_link(rec)
-    safe_body = _close_unclosed_fences(rec.content_md.strip())
+    safe_body = close_unclosed_fences(rec.content_md.strip())
     meta_line = (
         f"> Source: {source_link} | Record: [`{short_id}`](#rec-{rec.uuid}) "
         f"| By `{rec.ingested_by}` on {date_part}"
@@ -100,7 +76,7 @@ def _render_record_block(rec: RecordSummary) -> list[str]:
     ]
     if active_links:
         links_md = " · ".join(
-            f"[{_escape_md_link_label(lt.name)}](/kb/{lt.full_path})"
+            f"[{escape_md_link_label(lt.name)}](/kb/{lt.full_path})"
             for lt in active_links
         )
         lines.append(f"{meta_line}  ")
@@ -313,17 +289,7 @@ class MarkdownSyncManager:
                 except OSError:
                     already_current = False
             if not already_current:
-                fd, tmp_name = tempfile.mkstemp(
-                    prefix=".tmp_", suffix=".md", dir=str(target.parent)
-                )
-                try:
-                    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-                        handle.write(content)
-                    os.replace(tmp_name, target)
-                except Exception:
-                    if os.path.exists(tmp_name):
-                        os.unlink(tmp_name)
-                    raise
+                atomic_write_text(target, content, prefix=".tmp_", suffix=".md")
 
             if old_relpath and old_relpath != relpath:
                 self.delete_title_file(old_relpath)
@@ -337,18 +303,26 @@ class MarkdownSyncManager:
         repo: MakuloreRepository | None = None,
     ) -> Path | None:
         """Write markdown for active titles, or remove stale .md files for archived titles."""
+        if repo is not None:
+            with self._lock:
+                result = self.sync_title(repo, title.id, old_relpath=old_relpath)
+                if (
+                    result is None
+                    and title.markdown_relpath
+                    and title.markdown_relpath != old_relpath
+                ):
+                    self.delete_title_file(title.markdown_relpath)
+                ref_ids = repo.list_referencing_title_ids([title.id]) - {title.id}
+                if ref_ids:
+                    self.sync_titles(repo, ref_ids)
+                return result
+
         if title.status != "active":
             self.delete_title_file(title.markdown_relpath)
             if old_relpath and old_relpath != title.markdown_relpath:
                 self.delete_title_file(old_relpath)
-            result = None
-        else:
-            result = self.write_title(title, old_relpath=old_relpath)
-        if repo is not None:
-            ref_ids = repo.list_referencing_title_ids([title.id]) - {title.id}
-            if ref_ids:
-                self.sync_titles(repo, ref_ids)
-        return result
+            return None
+        return self.write_title(title, old_relpath=old_relpath)
 
     def sync_moved_titles(
         self, repo: MakuloreRepository, moved_titles: list[tuple[str, str]]
@@ -393,14 +367,22 @@ class MarkdownSyncManager:
 
     def read_title_markdown(self, detail: TitleDetail) -> str:
         """Return rendered or synchronized disk Markdown safely under the sync lock."""
+        expected = render_title_markdown(detail)
         if detail.status == "archived":
-            return render_title_markdown(detail)
+            return expected
         with self._lock:
             relpath = detail.markdown_relpath or f"{detail.full_path}.md"
             target = self._safe_target(relpath)
-            if not target.exists():
-                target = self.write_title(detail)
-            return target.read_text(encoding="utf-8")
+            if target.exists():
+                try:
+                    disk_text = target.read_text(encoding="utf-8")
+                    if disk_text == expected:
+                        return disk_text
+                except OSError:
+                    pass
+            target.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(target, expected, prefix=".tmp_", suffix=".md")
+            return expected
 
     def sync_all(self, repo: MakuloreRepository) -> list[Path]:
         with self._lock:

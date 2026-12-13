@@ -2999,3 +2999,49 @@ def test_batch_a_installers_cli_json_records_okf_and_decision_fixes(
     assert triage.chunk_matches[0].heading_ids == ["h2"]
     assert triage.chunk_matches[1].new_heading_title_ids == ["t1"]
     api_client.close()
+
+
+def test_chunk_markdown_commonmark_nested_and_indented_fences() -> None:
+    """Verify CommonMark FenceTracker ignores nested 3-backtick blocks inside 4-backtick fences and 4-space indents."""
+    from makulore.client.chunker import chunk_markdown
+    from makulore.utils import FenceTracker
+
+    tracker = FenceTracker()
+    assert tracker.step("````markdown") is True
+    assert tracker.in_fence is True
+    # 3-backtick fence inside a 4-backtick fence must NOT close it
+    assert tracker.step("```python") is False
+    assert tracker.in_fence is True
+    assert tracker.step("```") is False
+    assert tracker.in_fence is True
+    # 4-space indented fence cannot open or close
+    assert tracker.step("    ````") is False
+    assert tracker.in_fence is True
+    # Closing requires >= 4 backticks with empty info string
+    assert tracker.step("````") is True
+    assert tracker.in_fence is False
+    # Opening backtick fence with backtick in info string is forbidden per CommonMark
+    assert tracker.step("```foo`bar") is False
+    assert tracker.in_fence is False
+
+    md = (
+        "# Guide\n\n"
+        "## Real Section\n\n"
+        "````markdown\n"
+        "```bash\n"
+        "## Fake Heading Inside Fence\n"
+        "echo ok\n"
+        "```\n"
+        "    ```\n"
+        "## Still Inside Outer Fence\n"
+        "````\n\n"
+        "## Next Real Section\n\n"
+        + ("Outside body sentence. " * 6)
+        + "\n"
+    )
+    chunks = chunk_markdown(md, max_chunk_chars=220)
+    assert len(chunks) == 2
+    assert "## Fake Heading Inside Fence" in chunks[0].content_md
+    assert "## Still Inside Outer Fence" in chunks[0].content_md
+    assert "Real Section" in chunks[0].locator
+    assert chunks[1].locator == "Guide > Next Real Section"

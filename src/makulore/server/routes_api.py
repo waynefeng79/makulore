@@ -6,13 +6,11 @@ import hashlib
 import json
 import mimetypes
 import os
-import re
 import shutil
 import tempfile
 import uuid
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 from fastapi import (
     APIRouter,
@@ -84,6 +82,19 @@ from makulore.server.auth import (
     require_user,
 )
 from makulore.server.deps import get_config, get_repo, get_sync
+from makulore.server.services import (
+    actor_label,
+    build_raw_source_response,
+    create_title_and_sync,
+    delete_record_and_sync,
+    delete_source_and_sync,
+    delete_stored_source_file,
+    delete_title_and_sync,
+    rename_folder_and_sync,
+    rename_source_and_sync,
+    update_record_and_sync,
+    update_title_and_sync,
+)
 
 router = APIRouter(prefix="/api/v1", tags=["api"])
 
@@ -92,8 +103,7 @@ MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 UPLOAD_CHUNK_SIZE = 64 * 1024
 
 
-def _actor_label(user: UserPublic) -> str:
-    return user.username
+_actor_label = actor_label
 
 
 def _require_author_for_inactive(user: UserPublic | None, include_inactive: bool) -> None:
@@ -303,15 +313,15 @@ def rename_folder(
     sync: MarkdownSyncManager = Depends(get_sync),
     user: UserPublic = Depends(require_admin),
 ) -> FolderDetail:
-    renamed, moved_titles = repo.rename_folder(
+    return rename_folder_and_sync(
+        repo,
+        sync,
         payload.old_path,
         payload.new_path,
         description=payload.description,
         system_prompt=payload.system_prompt,
-        actor=_actor_label(user),
+        actor=actor_label(user),
     )
-    sync.sync_moved_titles(repo, moved_titles)
-    return renamed
 
 
 @router.get("/folders/root", response_model=FolderDetail)
@@ -379,13 +389,13 @@ def create_title(
     sync: MarkdownSyncManager = Depends(get_sync),
     user: UserPublic = Depends(require_author),
 ) -> TitleDetail:
-    created = repo.create_title(
+    return create_title_and_sync(
+        repo,
+        sync,
         payload,
-        actor=_actor_label(user),
+        actor=actor_label(user),
         require_existing_folder=(user.role != "admin"),
     )
-    sync.write_title(created)
-    return created
 
 
 @router.get("/catalog/headings", response_model=HeadingCatalogResponse)
@@ -492,9 +502,7 @@ def update_title(
     sync: MarkdownSyncManager = Depends(get_sync),
     user: UserPublic = Depends(require_admin),
 ) -> TitleDetail:
-    updated, old_relpath = repo.update_title(title_ref, payload, actor=_actor_label(user))
-    sync.apply_title_update(updated, old_relpath=old_relpath, repo=repo)
-    return updated
+    return update_title_and_sync(repo, sync, title_ref, payload, actor=actor_label(user))
 
 
 @router.delete("/titles/{title_ref:path}")
@@ -504,11 +512,7 @@ def delete_title(
     sync: MarkdownSyncManager = Depends(get_sync),
     _: UserPublic = Depends(require_admin),
 ) -> dict[str, str]:
-    ref_titles = repo.list_referencing_title_ids([title_ref])
-    relpath = repo.delete_title(title_ref)
-    sync.delete_title_file(relpath)
-    if ref_titles:
-        sync.sync_titles(repo, ref_titles)
+    relpath = delete_title_and_sync(repo, sync, title_ref)
     return {"deleted": title_ref, "markdown_removed": relpath}
 
 
@@ -728,29 +732,6 @@ def register_url_source(
     )
 
 
-def delete_stored_source_file(config: ServerConfig, stored_relpath: str | None) -> None:
-    """Safely unlink an uploaded local source file and its empty UUID directory."""
-    if not stored_relpath:
-        return
-    uploads_root = config.uploads_dir.resolve()
-    target = (uploads_root / stored_relpath).resolve()
-    if target == uploads_root:
-        return
-    try:
-        target.relative_to(uploads_root)
-    except ValueError:
-        return
-    try:
-        target.unlink(missing_ok=True)
-    except OSError:
-        return
-    if target.parent != uploads_root:
-        try:
-            target.parent.rmdir()
-        except OSError:
-            pass
-
-
 @router.get("/sources", response_model=list[SourceSummary])
 def list_sources(
     limit: int = Query(default=200, ge=1, le=1000),
@@ -779,12 +760,7 @@ def update_source(
     sync: MarkdownSyncManager = Depends(get_sync),
     user: UserPublic = Depends(require_admin),
 ) -> SourceSummary:
-    updated, affected_titles = repo.rename_source(
-        source_uuid, payload.title, actor=_actor_label(user)
-    )
-    if affected_titles:
-        sync.sync_titles(repo, affected_titles)
-    return updated
+    return rename_source_and_sync(repo, sync, source_uuid, payload.title, actor=actor_label(user))
 
 
 @router.delete("/sources/{source_uuid}")
@@ -795,73 +771,10 @@ def delete_source(
     sync: MarkdownSyncManager = Depends(get_sync),
     user: UserPublic = Depends(require_admin),
 ) -> dict[str, Any]:
-    affected_titles, stored_relpath = repo.delete_source(source_uuid, actor=_actor_label(user))
-    delete_stored_source_file(config, stored_relpath)
-    if affected_titles:
-        sync.sync_titles(repo, affected_titles)
-    return {"deleted": source_uuid, "affected_titles": sorted(affected_titles)}
-
-
-_SAFE_INLINE_MIMES = {
-    "application/pdf",
-    "image/png",
-    "image/jpeg",
-    "image/webp",
-    "image/gif",
-    "text/plain",
-}
-
-
-def _safe_content_disposition(disposition: str, filename: str) -> str:
-    clean_raw = re.sub(r"[\r\n]+", " ", filename).strip() or "download.bin"
-    ascii_fallback = re.sub(r'[^A-Za-z0-9._ -]', "_", clean_raw).strip() or "download.bin"
-    encoded = quote(clean_raw, safe="")
-    return f'{disposition}; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded}'
-
-
-def build_raw_source_response(
-    source_uuid: str,
-    *,
-    download: bool,
-    repo: MakuloreRepository,
-    config: ServerConfig,
-) -> FileResponse:
-    """Build a safe inline or attachment FileResponse for an uploaded local source file."""
-    src = repo.get_source_file_meta(source_uuid)
-
-    if src["source_type"] != "file" or not src["stored_relpath"]:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Source is a URL and has no stored local file",
-        )
-
-    uploads_root = config.uploads_dir.resolve()
-    target = (uploads_root / str(src["stored_relpath"])).resolve()
-    try:
-        target.relative_to(uploads_root)
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid file path") from exc
-
-    if target == uploads_root or not target.exists() or not target.is_file():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Stored file missing on disk")
-
-    raw_mime = str(src["mime_type"] or "application/octet-stream").split(";", 1)[0].strip().lower()
-    disposition = "inline" if (not download and raw_mime in _SAFE_INLINE_MIMES) else "attachment"
-    media_type = raw_mime if disposition == "inline" else "application/octet-stream"
-    filename = str(src["original_filename"] or "") or target.name
-    resp_headers = {
-        "Content-Disposition": _safe_content_disposition(disposition, filename),
-        "X-Content-Type-Options": "nosniff",
-    }
-    if disposition == "inline":
-        resp_headers["Content-Security-Policy"] = (
-            "default-src 'none'; object-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'self'"
-        )
-    return FileResponse(
-        path=target,
-        media_type=media_type,
-        headers=resp_headers,
+    affected_titles = delete_source_and_sync(
+        repo, config, sync, source_uuid, actor=actor_label(user)
     )
+    return {"deleted": source_uuid, "affected_titles": sorted(affected_titles)}
 
 
 @router.get("/sources/{source_uuid}/raw")
@@ -914,11 +827,7 @@ def update_record(
     sync: MarkdownSyncManager = Depends(get_sync),
     user: UserPublic = Depends(require_author),
 ) -> RecordWithTitle:
-    updated, affected_title_ids = repo.update_record(
-        record_uuid, payload, actor=_actor_label(user)
-    )
-    sync.sync_titles(repo, affected_title_ids)
-    return updated
+    return update_record_and_sync(repo, sync, record_uuid, payload, actor=actor_label(user))
 
 
 @router.get("/records/{record_uuid}/history", response_model=list[CurationEvent])
@@ -938,8 +847,7 @@ def delete_record(
     sync: MarkdownSyncManager = Depends(get_sync),
     user: UserPublic = Depends(require_author),
 ) -> dict[str, str]:
-    affected_title_ids = repo.delete_record(record_uuid, actor=_actor_label(user))
-    sync.sync_titles(repo, affected_title_ids)
+    delete_record_and_sync(repo, sync, record_uuid, actor=actor_label(user))
     return {"deleted": record_uuid}
 
 

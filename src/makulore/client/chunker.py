@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Literal
 
 from makulore.models import SourceChunk
-from makulore.utils import truncate_text
+from makulore.utils import FenceTracker, truncate_text
 
 DEFAULT_MAX_CHUNK_CHARS = 12_000
 PREVIEW_CHARS = 240
@@ -19,7 +19,6 @@ _PAGE_RE = re.compile(r"^##\s+Page\s+(\d+)\b.*$")
 _SLIDE_RE = re.compile(r"^##\s+Slide\s+(\d+)\b.*$")
 _SHEET_RE = re.compile(r"^##\s+Sheet:\s*(.+?)\s*$")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
-_FENCE_RE = re.compile(r"^(```|~~~)")
 _TABLE_SEP_RE = re.compile(r"^\|[\s:|-]+\|?\s*$")
 
 
@@ -42,30 +41,8 @@ def _truncate_label(label: str, limit: int = 80) -> str:
     return truncate_text(label, limit)
 
 
-class _FenceTracker:
-    """Track opening/closing backtick or tilde code fence state line by line."""
-
-    def __init__(self) -> None:
-        self.in_fence = False
-        self.fence_char = ""
-
-    def step(self, line: str) -> bool:
-        """Advance fence state for `line`; returns True if `line` is a fence delimiter."""
-        fence_m = _FENCE_RE.match(line.strip())
-        if not fence_m:
-            return False
-        marker = fence_m.group(1)
-        if not self.in_fence:
-            self.in_fence = True
-            self.fence_char = marker[0]
-        elif marker[0] == self.fence_char:
-            self.in_fence = False
-            self.fence_char = ""
-        return True
-
-
 def _has_structural_passages(lines: list[str]) -> bool:
-    tracker = _FenceTracker()
+    tracker = FenceTracker()
     for line in lines:
         if tracker.step(line) or tracker.in_fence or _PAGE_RE.match(line):
             continue
@@ -77,7 +54,7 @@ def _has_structural_passages(lines: list[str]) -> bool:
 def _split_paragraph_blocks_fence_aware(lines: list[str]) -> list[list[str]]:
     blocks: list[list[str]] = []
     cur: list[str] = []
-    tracker = _FenceTracker()
+    tracker = FenceTracker()
 
     for line in lines:
         if tracker.step(line):
@@ -110,7 +87,7 @@ def _parse_passages(text: str) -> list[_Passage]:
         for block in blocks:
             # Check if block consists purely of page markers (outside code fences)
             non_page_lines: list[str] = []
-            tracker = _FenceTracker()
+            tracker = FenceTracker()
             for ln in block:
                 if tracker.step(ln) or tracker.in_fence:
                     non_page_lines.append(ln)
@@ -164,7 +141,7 @@ def _parse_passages(text: str) -> list[_Passage]:
     cur_ancestors: list[str] = []
     cur_pages: list[int] = []
     cur_lines: list[str] = []
-    tracker = _FenceTracker()
+    tracker = FenceTracker()
 
     def add_page(target_pages: list[int], page_num: int) -> None:
         if page_num not in target_pages:
@@ -266,7 +243,7 @@ def _parse_passages(text: str) -> list[_Passage]:
 
 def _extract_pages_from_text(text: str) -> list[int]:
     pages: list[int] = []
-    tracker = _FenceTracker()
+    tracker = FenceTracker()
     for line in text.split("\n"):
         if tracker.step(line) or tracker.in_fence:
             continue
@@ -279,7 +256,7 @@ def _extract_pages_from_text(text: str) -> list[int]:
 
 def _first_page_marker_index(text: str) -> int:
     """Return the character offset of the first non-fenced page marker, or -1."""
-    tracker = _FenceTracker()
+    tracker = FenceTracker()
     offset = 0
     for line in text.split("\n"):
         if not tracker.step(line) and not tracker.in_fence and _PAGE_RE.match(line):

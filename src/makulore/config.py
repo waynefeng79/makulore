@@ -13,6 +13,8 @@ from typing import Literal
 import tomli_w
 from pydantic import BaseModel, Field, field_validator
 
+from makulore.utils import atomic_write_text
+
 
 def _env_bool(name: str, default: bool) -> bool:
     raw = os.environ.get(name)
@@ -269,23 +271,15 @@ class ClientConfig(BaseModel):
 
     def save(self, path: Path | None = None) -> Path:
         cfg_path = path or default_client_config_path()
-        cfg_path.parent.mkdir(parents=True, exist_ok=True)
         payload = self.model_dump(exclude_none=True)
         content = tomli_w.dumps(payload)
-        fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", suffix=".toml", dir=str(cfg_path.parent))
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(content)
-            try:
-                os.chmod(tmp_name, 0o600)
-            except OSError:
-                pass
-            os.replace(tmp_name, cfg_path)
-        except Exception:
-            if os.path.exists(tmp_name):
-                os.unlink(tmp_name)
-            raise
-        return cfg_path
+        return atomic_write_text(
+            cfg_path,
+            content,
+            prefix=".tmp_",
+            suffix=".toml",
+            mode=0o600,
+        )
 
 
 def find_skill_path(skill_name: str = "makulore-ingest") -> Path:

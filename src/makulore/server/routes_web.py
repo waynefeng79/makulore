@@ -56,7 +56,18 @@ from makulore.server.auth import (
     is_trusted_user,
 )
 from makulore.server.deps import get_config, get_repo, get_sync
-from makulore.server.routes_api import build_raw_source_response, delete_stored_source_file
+from makulore.server.services import (
+    actor_label,
+    build_raw_source_response,
+    create_title_and_sync,
+    delete_record_and_sync,
+    delete_source_and_sync,
+    delete_title_and_sync,
+    rename_folder_and_sync,
+    rename_source_and_sync,
+    update_record_and_sync,
+    update_title_and_sync,
+)
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
@@ -64,8 +75,7 @@ templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 router = APIRouter(tags=["web"])
 
 
-def _actor_label(user: UserPublic) -> str:
-    return user.username
+_actor_label = actor_label
 
 
 def _cookie_secure(request: Request) -> bool:
@@ -585,17 +595,18 @@ def web_edit_record(
             superseded_by_uuid=clean_sup,
             linked_title_ids=clean_links,
         )
-        updated, affected = repo.update_record(
+        updated = update_record_and_sync(
+            repo,
+            sync,
             record_uuid,
             payload,
-            actor=_actor_label(actor),
+            actor=actor_label(actor),
             preserve_archived_links=(active_only != "0"),
         )
     except NotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except (ValidationError, PydanticValidationError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    sync.sync_titles(repo, affected)
     qs = "mode=manage" if active_only != "0" else "mode=manage&active_only=0"
     return RedirectResponse(
         url=f"/kb/{updated.title_full_path}?{qs}#rec-{updated.uuid}",
@@ -614,10 +625,9 @@ def web_delete_record(
 ) -> RedirectResponse:
     actor = _require_web_author(request, user)
     try:
-        affected = repo.delete_record(record_uuid, actor=_actor_label(actor))
+        delete_record_and_sync(repo, sync, record_uuid, actor=actor_label(actor))
     except NotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    sync.sync_titles(repo, affected)
     safe_target = _safe_return_to(return_to, "/")
     return RedirectResponse(url=safe_target, status_code=status.HTTP_303_SEE_OTHER)
 
@@ -752,9 +762,11 @@ def quick_create_title_submit(
     actor = _require_web_author(request, user)
     target = _safe_return_to(return_to, "/manage/titles")
     try:
-        created = repo.create_title(
+        created = create_title_and_sync(
+            repo,
+            sync,
             TitleCreate(name=name, folder_path=folder_path),
-            actor=_actor_label(actor),
+            actor=actor_label(actor),
             require_existing_folder=(actor.role != "admin"),
         )
     except (ValidationError, PydanticValidationError, ConflictError) as exc:
@@ -762,7 +774,6 @@ def quick_create_title_submit(
             url=_redirect_with_param(target, "error", str(exc)),
             status_code=status.HTTP_303_SEE_OTHER,
         )
-    sync.write_title(created)
     dest = (
         _redirect_with_param(target, "msg", f"Created {created.full_path}")
         if not return_to
@@ -822,7 +833,9 @@ def create_title_submit(
 ) -> Response:
     actor = _require_web_author(request, user)
     try:
-        created = repo.create_title(
+        created = create_title_and_sync(
+            repo,
+            sync,
             TitleCreate(
                 name=name,
                 folder_path=folder_path,
@@ -830,7 +843,7 @@ def create_title_submit(
                 description=description,
                 system_prompt=system_prompt,
             ),
-            actor=_actor_label(actor),
+            actor=actor_label(actor),
             require_existing_folder=(actor.role != "admin"),
         )
     except (ValidationError, PydanticValidationError, ConflictError) as exc:
@@ -849,7 +862,6 @@ def create_title_submit(
             status_code=400,
         )
 
-    sync.write_title(created)
     return RedirectResponse(url=f"/kb/{created.full_path}", status_code=status.HTTP_303_SEE_OTHER)
 
 
@@ -899,7 +911,9 @@ def edit_title_submit(
         else None
     )
     try:
-        updated, old_relpath = repo.update_title(
+        updated = update_title_and_sync(
+            repo,
+            sync,
             title_id,
             TitleUpdate(
                 name=name,
@@ -909,7 +923,7 @@ def edit_title_submit(
                 system_prompt=system_prompt,
                 status=parsed_status,
             ),
-            actor=_actor_label(actor),
+            actor=actor_label(actor),
         )
     except NotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -926,7 +940,6 @@ def edit_title_submit(
         )
         return templates.TemplateResponse(request, "title_form.html", ctx, status_code=400)
 
-    sync.apply_title_update(updated, old_relpath=old_relpath, repo=repo)
     return RedirectResponse(url=f"/kb/{updated.full_path}", status_code=status.HTTP_303_SEE_OTHER)
 
 
@@ -941,14 +954,15 @@ def _set_title_status_submit(
 ) -> RedirectResponse:
     actor = _require_web_admin(request, user)
     try:
-        updated, old_relpath = repo.update_title(
+        updated = update_title_and_sync(
+            repo,
+            sync,
             title_id,
             TitleUpdate(status=new_status),
-            actor=_actor_label(actor),
+            actor=actor_label(actor),
         )
     except NotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    sync.apply_title_update(updated, old_relpath=old_relpath, repo=repo)
     verb = "Archived" if new_status == "archived" else "Restored"
     return _redirect(return_to, "/manage/titles", msg=f"{verb} {updated.full_path}")
 
@@ -988,18 +1002,12 @@ def delete_title_submit(
 ) -> RedirectResponse:
     _require_web_admin(request, user)
     target = _safe_return_to(return_to, "/manage/titles")
-    ref_titles: set[str] = set()
     try:
-        ref_titles = repo.list_referencing_title_ids([title_id])
-        relpath = repo.delete_title(title_id)
+        relpath = delete_title_and_sync(repo, sync, title_id)
     except NotFoundError:
         relpath = ""
     except ValidationError as exc:
         return _redirect(target, "/manage/titles", error=str(exc))
-    if relpath:
-        sync.delete_title_file(relpath)
-        if ref_titles:
-            sync.sync_titles(repo, ref_titles)
     deleted_kb_path = f"/kb/{relpath[:-3]}" if relpath.endswith(".md") else ""
     target_path = urlsplit(target).path.rstrip("/")
     if deleted_kb_path and target_path == deleted_kb_path.rstrip("/"):
@@ -1147,19 +1155,20 @@ def save_folder_submit(
     actor = _require_web_admin(request, user)
     if original_path.strip():
         try:
-            saved, moved_titles = repo.rename_folder(
+            saved = rename_folder_and_sync(
+                repo,
+                sync,
                 original_path,
                 path,
                 description=description,
                 system_prompt=system_prompt,
-                actor=_actor_label(actor),
+                actor=actor_label(actor),
             )
         except (ValidationError, NotFoundError, ConflictError) as exc:
             return _redirect(
                 f"/manage/folders/edit?path={quote(original_path)}",
                 error=str(exc),
             )
-        sync.sync_moved_titles(repo, moved_titles)
         orig_clean = original_path.strip().strip("/")
         msg_text = (
             f"Moved folder {orig_clean} to {saved.path}"
@@ -1266,13 +1275,9 @@ def edit_source_submit(
 ) -> RedirectResponse:
     actor = _require_web_admin(request, user)
     try:
-        updated, affected_titles = repo.rename_source(
-            source_uuid, title, actor=_actor_label(actor)
-        )
+        updated = rename_source_and_sync(repo, sync, source_uuid, title, actor=actor_label(actor))
     except (ValidationError, NotFoundError) as exc:
         return _redirect("/manage/sources", error=str(exc))
-    if affected_titles:
-        sync.sync_titles(repo, affected_titles)
     return _redirect("/manage/sources", msg=f"Renamed source to {updated.title}")
 
 
@@ -1287,14 +1292,9 @@ def delete_source_submit(
 ) -> RedirectResponse:
     actor = _require_web_admin(request, user)
     try:
-        affected_titles, stored_relpath = repo.delete_source(
-            source_uuid, actor=_actor_label(actor)
-        )
+        delete_source_and_sync(repo, config, sync, source_uuid, actor=actor_label(actor))
     except NotFoundError as exc:
         return _redirect("/manage/sources", error=str(exc))
-    delete_stored_source_file(config, stored_relpath)
-    if affected_titles:
-        sync.sync_titles(repo, affected_titles)
     return _redirect("/manage/sources", msg="Deleted source and its records")
 
 

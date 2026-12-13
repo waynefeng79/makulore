@@ -31,6 +31,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(
 );
 """
 
+CURRENT_SCHEMA_VERSION = 2
+
 
 class Database:
     """SQLite database manager configured with WAL mode and foreign keys."""
@@ -51,6 +53,7 @@ class Database:
             conn = self._connect(enable_wal=True)
             try:
                 conn.executescript(schema_sql)
+                user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
                 if is_legacy_fts_schema(conn):
                     conn.execute("BEGIN IMMEDIATE")
                     try:
@@ -63,6 +66,33 @@ class Database:
                             conn.rollback()
                         raise
                     self.fts_needs_rebuild = True
+                else:
+                    has_active_records = (
+                        conn.execute(
+                            """
+                            SELECT 1 FROM records r
+                            JOIN titles t ON t.id = r.title_id
+                            WHERE r.status = 'active' AND t.status = 'active'
+                            LIMIT 1
+                            """
+                        ).fetchone()
+                        is not None
+                    )
+                    records_fts_empty = (
+                        conn.execute("SELECT 1 FROM records_fts_map LIMIT 1").fetchone() is None
+                    )
+                    has_any_content = (
+                        has_active_records
+                        or conn.execute("SELECT 1 FROM titles LIMIT 1").fetchone() is not None
+                        or conn.execute("SELECT 1 FROM sources LIMIT 1").fetchone() is not None
+                    )
+                    if user_version < CURRENT_SCHEMA_VERSION:
+                        if has_any_content:
+                            self.fts_needs_rebuild = True
+                        else:
+                            conn.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION}")
+                    elif has_active_records and records_fts_empty:
+                        self.fts_needs_rebuild = True
                 self._initialized = True
             finally:
                 conn.close()

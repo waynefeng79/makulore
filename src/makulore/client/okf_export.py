@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import json
-import os
 import posixpath
 import re
-import tempfile
 import zipfile
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
@@ -15,17 +13,19 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
 
-from makulore.markdown_sync.renderer import (
-    _close_unclosed_fences,
-    _escape_md_link_label,
-    is_safe_http_url,
-)
+from makulore.markdown_sync.renderer import is_safe_http_url
 from makulore.models import (
     FolderCatalogItem,
     HeadingNode,
     RecordSummary,
     TitleCatalogItem,
     TitleDetail,
+)
+from makulore.utils import (
+    atomic_temp_path,
+    close_unclosed_fences,
+    escape_md_link_label,
+    escape_md_url,
 )
 
 if TYPE_CHECKING:
@@ -121,17 +121,6 @@ def _utc_now_iso() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def _escape_url(url: str) -> str:
-    return (
-        url.strip()
-        .replace(" ", "%20")
-        .replace("<", "%3C")
-        .replace(">", "%3E")
-        .replace("(", "%28")
-        .replace(")", "%29")
-    )
-
-
 def _relative_posix_path(from_file: str, to_file: str) -> str:
     base_dir = posixpath.dirname(from_file) or "."
     return posixpath.relpath(to_file, base_dir)
@@ -216,9 +205,9 @@ def _format_portable_source(
 ) -> str:
     label = rec.source_title or rec.source_filename or rec.source_url or rec.source_id[:8]
     if rec.source_url and is_safe_http_url(rec.source_url):
-        link = f"[{_escape_md_link_label(label)}]({_escape_url(rec.source_url)})"
+        link = f"[{escape_md_link_label(label)}]({escape_md_url(rec.source_url)})"
     elif base_url:
-        link = f"[{_escape_md_link_label(label)}]({_escape_url(f'{base_url}/sources/{rec.source_id}')})"
+        link = f"[{escape_md_link_label(label)}]({escape_md_url(f'{base_url}/sources/{rec.source_id}')})"
     else:
         link = label
     if rec.locator:
@@ -236,7 +225,7 @@ def _render_okf_record_block(
     short_id = rec.uuid[:8]
     date_part = rec.created_at[:10] if rec.created_at else ""
     source_ref = _format_portable_source(rec, base_url=base_url)
-    safe_body = _close_unclosed_fences(rec.content_md.strip())
+    safe_body = close_unclosed_fences(rec.content_md.strip())
     meta_line = (
         f"> Source: {source_ref} | Record `{short_id}` | By `{rec.ingested_by}` on {date_part}"
     )
@@ -246,7 +235,7 @@ def _render_okf_record_block(
     lines: list[str] = [safe_body, ""]
     if active_links:
         links_md = " · ".join(
-            f"[{_escape_md_link_label(lt.name)}]({_escape_url(_relative_posix_path(current_relpath, export_paths[lt.id]))})"
+            f"[{escape_md_link_label(lt.name)}]({escape_md_url(_relative_posix_path(current_relpath, export_paths[lt.id]))})"
             for lt in active_links
         )
         lines.append(f"{meta_line}  ")
@@ -424,7 +413,7 @@ def _render_root_index(
             desc = _single_line_desc(folder_desc_map.get(fp, ""))
             suffix = f" — {desc}" if desc else ""
             lines.append(
-                f"{indent}- [{_escape_md_link_label(name)}]({_escape_url(f'{fp}/index.md')}){suffix}"
+                f"{indent}- [{escape_md_link_label(name)}]({escape_md_url(f'{fp}/index.md')}){suffix}"
             )
         lines.append("")
 
@@ -437,7 +426,7 @@ def _render_root_index(
             clean_desc = _single_line_desc(title.description)
             desc = f" — {clean_desc}" if clean_desc else ""
             lines.append(
-                f"- [{_escape_md_link_label(title.name)}]({_escape_url(relpath)}) (`{okf_type}`){desc}"
+                f"- [{escape_md_link_label(title.name)}]({escape_md_url(relpath)}) (`{okf_type}`){desc}"
             )
     else:
         lines.append("_No pages exported._")
@@ -472,7 +461,7 @@ def _render_folder_index(
             child_desc = _single_line_desc(folder_desc_map.get(child_fp, ""))
             suffix = f" — {child_desc}" if child_desc else ""
             lines.append(
-                f"- [{_escape_md_link_label(child_name)}]({_escape_url(f'{child_name}/index.md')}){suffix}"
+                f"- [{escape_md_link_label(child_name)}]({escape_md_url(f'{child_name}/index.md')}){suffix}"
             )
         lines.append("")
 
@@ -484,7 +473,7 @@ def _render_folder_index(
             clean_tdesc = _single_line_desc(title.description)
             tdesc = f" — {clean_tdesc}" if clean_tdesc else ""
             lines.append(
-                f"- [{_escape_md_link_label(title.name)}]({_escape_url(filename)}){tdesc}"
+                f"- [{escape_md_link_label(title.name)}]({escape_md_url(filename)}){tdesc}"
             )
         lines.append("")
 
@@ -556,18 +545,10 @@ def build_okf_bundle_files(
 def write_okf_zip(output_path: Path, files: Mapping[str, str]) -> Path:
     """Atomically write an OKF bundle mapping to a compressed `.zip` archive."""
     resolved = Path(output_path)
-    resolved.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".okf_", suffix=".zip", dir=str(resolved.parent))
-    os.close(fd)
-    try:
-        with zipfile.ZipFile(tmp_name, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    with atomic_temp_path(resolved, prefix=".okf_", suffix=".zip") as tmp_path:
+        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             for relpath in sorted(files):
                 zf.writestr(relpath, files[relpath].encode("utf-8"))
-        os.replace(tmp_name, resolved)
-    except BaseException:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
-        raise
     return resolved
 
 

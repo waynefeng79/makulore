@@ -5,15 +5,15 @@ from __future__ import annotations
 import json
 import os
 import re
-import stat
 import sys
-import tempfile
 import tomllib
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel
+
+from makulore.utils import atomic_write_text
 
 SERVER_NAME = "makulore"
 SUPPORTED_MCP_AGENTS = ("all", "antigravity", "copilot", "vscode", "claude", "cursor", "codex")
@@ -117,29 +117,14 @@ def resolve_mcp_targets(
 
 def _atomic_write_text(path: Path, text: str) -> None:
     """Safely write text via temp file + atomic replace, preserving symlinks and file mode."""
-    target = path.resolve() if path.is_symlink() else path
-    target.parent.mkdir(parents=True, exist_ok=True)
-    orig_mode: int | None = None
-    if target.exists():
-        try:
-            orig_mode = stat.S_IMODE(target.stat().st_mode)
-        except OSError:
-            orig_mode = None
-
-    fd, tmp_name = tempfile.mkstemp(prefix=".makulore-mcp-", suffix=".tmp", dir=str(target.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(text)
-        if orig_mode is not None:
-            try:
-                os.chmod(tmp_path, orig_mode)
-            except OSError:
-                pass
-        os.replace(tmp_path, target)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    atomic_write_text(
+        path,
+        text,
+        prefix=".makulore-mcp-",
+        suffix=".tmp",
+        preserve_mode=True,
+        follow_symlinks=True,
+    )
 
 
 def _load_json_root(path: Path) -> dict[str, object]:
