@@ -27,6 +27,9 @@ from makulore.models import (
     AskTraceUpdate,
     FolderUpsert,
     IngestionPlan,
+    LintSeverity,
+    RecordStatus,
+    RecordUpdate,
     ReingestMode,
     TitleCreate,
     TitleStatus,
@@ -445,6 +448,62 @@ def ask_set_feedback(
         return client.update_ask_trace(
             ask_id,
             AskTraceUpdate(feedback=feedback, feedback_note=note),
+        ).model_dump()
+
+
+@mcp.tool()
+@_mcp_error_boundary
+def lint_kb(
+    folder: str | None = None,
+    title: str | None = None,
+    severity: LintSeverity | None = None,
+    checks: list[str] | None = None,
+    bloated_heading: int | None = None,
+    bloated_title: int | None = None,
+    stale_days: int | None = None,
+    duplicate_similarity: float | None = None,
+    limit: int = 200,
+) -> dict[str, Any]:
+    """Run deterministic structural, link, record, and Q&A gap checks over the KB (or scope to a folder/Title) and return a compact LintReport."""
+    with _tool_client() as client:
+        return client.lint_kb(
+            folder=folder,
+            title=title,
+            severity=severity,
+            checks=checks,
+            bloated_heading=bloated_heading,
+            bloated_title=bloated_title,
+            stale_days=stale_days,
+            duplicate_similarity=duplicate_similarity,
+            limit=limit,
+        ).to_compact_dict()
+
+
+@mcp.tool()
+@_mcp_error_boundary
+def update_record(
+    record_uuid: str,
+    content_md: str | None = None,
+    locator: str | None = None,
+    title_id: str | None = None,
+    heading_path: list[str] | None = None,
+    status: RecordStatus | None = None,
+    superseded_by_uuid: str | None = None,
+    linked_title_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Update an existing Record's content, locator, Title, heading_path, status ('active'|'superseded'|'archived'), superseded_by_uuid, or linked_title_ids (author/admin)."""
+    with _tool_client() as client:
+        return client.update_record(
+            record_uuid,
+            RecordUpdate(
+                content_md=content_md,
+                locator=locator,
+                title_id=title_id,
+                heading_path=heading_path,
+                status=status,
+                superseded_by_uuid=superseded_by_uuid,
+                linked_title_ids=linked_title_ids,
+            ),
         ).model_dump()
 
 

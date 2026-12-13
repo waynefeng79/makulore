@@ -193,8 +193,8 @@ def test_web_ui_wiki_rendering_source_viewer_and_search(tmp_path: Path) -> None:
     assert 'id="sidebar-search-input"' in dash.text
     assert 'id="layout-splitter"' in dash.text
     assert 'role="separator"' in dash.text
-    assert "/static/style.css?v=18" in dash.text
-    assert "/static/app.js?v=18" in dash.text
+    assert "/static/style.css?v=19" in dash.text
+    assert "/static/app.js?v=19" in dash.text
     assert client.get("/static/app.js").status_code == 200
     assert 'class="search-form"' not in dash.text
     assert 'href="/manage/folders/edit?path="' in dash.text
@@ -1954,3 +1954,69 @@ def test_web_ui_wiki_links_curate_edit_archive_and_backlinks(tmp_path: Path) -> 
     client.post("/api/v1/titles", headers=hdr, json={"folder_path": "platform", "name": "Shared"})
     ambig_del = client.post("/manage/titles/shared/delete", follow_redirects=False)
     assert ambig_del.status_code == 303
+
+
+def test_web_ui_manage_lint_rbac_filters_and_links(tmp_path: Path) -> None:
+    """Verify /manage/lint RBAC (reader 403, author/admin 200), nav visibility, filters, and jump links."""
+    cfg = ServerConfig(
+        data_dir=tmp_path / "data",
+        auth_mode="token",
+        admin_user="admin",
+        admin_password="pw",
+        admin_token="mk_lint_web_admin",
+    )
+    app = create_app(cfg)
+    admin_client = TestClient(app)
+    admin_client.post("/login", data={"username": "admin", "password": "pw"}, follow_redirects=False)
+    hdr = {"Authorization": "Bearer mk_lint_web_admin"}
+
+    admin_client.post(
+        "/api/v1/users",
+        headers=hdr,
+        json={"username": "alice", "display_name": "Alice", "role": "author", "password": "apw"},
+    )
+    admin_client.post(
+        "/api/v1/users",
+        headers=hdr,
+        json={"username": "bob", "display_name": "Bob", "role": "reader", "password": "bpw"},
+    )
+    t_resp = admin_client.post(
+        "/api/v1/titles", headers=hdr, json={"folder_path": "eng", "name": "No Desc Title"}
+    ).json()
+
+    author_client = TestClient(app)
+    author_client.post("/login", data={"username": "alice", "password": "apw"}, follow_redirects=False)
+    reader_client = TestClient(app)
+    reader_client.post("/login", data={"username": "bob", "password": "bpw"}, follow_redirects=False)
+
+    # Reader gets 403 and does not see Lint link in topbar; author & admin see it
+    assert reader_client.get("/manage/lint").status_code == 403
+    assert 'href="/manage/lint"' not in reader_client.get("/").text
+    assert 'href="/manage/lint"' in author_client.get("/").text
+
+    # Author can open /manage/lint and sees missing_title_description + jump link
+    lint_page = author_client.get("/manage/lint")
+    assert lint_page.status_code == 200
+    assert "Knowledge Base Lint" in lint_page.text
+    assert "missing_title_description" in lint_page.text
+    assert f'/manage/titles/{t_resp["id"]}/edit' in lint_page.text
+    assert "ask_knowledge_gap" not in lint_page.text
+
+    # Filters (folder + severity + invalid override validation error banner)
+    filtered = author_client.get("/manage/lint?folder=eng&severity=warning&check=missing_title_description")
+    assert filtered.status_code == 200
+    assert "has no routing description" in filtered.text
+    assert "has no active records" not in filtered.text
+
+    bad_override = admin_client.get("/manage/lint?bloated_heading=abc")
+    assert bad_override.status_code == 200
+    assert "must be an integer" in bad_override.text
+
+    # Title input, duplicate_similarity override, and folder+title validation error
+    assert 'name="title"' in lint_page.text
+    assert 'name="duplicate_similarity"' in lint_page.text
+    sim_page = author_client.get("/manage/lint?duplicate_similarity=0.5")
+    assert sim_page.status_code == 200
+    conflict_page = author_client.get("/manage/lint?folder=eng&title=eng/no-desc-title")
+    assert conflict_page.status_code == 200
+    assert "Specify either folder or title" in conflict_page.text

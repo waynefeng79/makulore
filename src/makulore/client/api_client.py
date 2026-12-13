@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, TypeVar
 from urllib.parse import quote
@@ -30,6 +31,7 @@ from makulore.models import (
     HeadingCatalogResponse,
     HeadingContextRequest,
     IngestionPlan,
+    LintReport,
     PasswordUpdate,
     RecordUpdate,
     RecordWithTitle,
@@ -552,3 +554,37 @@ class MakuloreClient:
     def delete_ask_trace(self, ask_id: str) -> dict[str, Any]:
         encoded = self._encode_single_id(ask_id, "ask ID")
         return self._request_json("DELETE", f"/api/v1/asks/{encoded}")
+
+    def lint_kb(
+        self,
+        *,
+        folder: str | None = None,
+        title: str | None = None,
+        severity: str | None = None,
+        checks: Sequence[str] | None = None,
+        bloated_heading: int | None = None,
+        bloated_title: int | None = None,
+        stale_days: int | None = None,
+        duplicate_similarity: float | None = None,
+        limit: int = 200,
+    ) -> LintReport:
+        params: dict[str, Any] = {"limit": limit}
+        if folder is not None and folder.strip():
+            params["folder"] = folder.strip()
+        if title is not None and title.strip():
+            params["title"] = title.strip()
+        if severity is not None and severity.strip():
+            params["severity"] = severity.strip()
+        if checks:
+            cleaned = [c.strip() for c in checks if c and c.strip()]
+            if cleaned:
+                params["checks"] = cleaned
+        if bloated_heading is not None:
+            params["bloated_heading"] = bloated_heading
+        if bloated_title is not None:
+            params["bloated_title"] = bloated_title
+        if stale_days is not None:
+            params["stale_days"] = stale_days
+        if duplicate_similarity is not None:
+            params["duplicate_similarity"] = duplicate_similarity
+        return self._request_model("GET", "/api/v1/lint", LintReport, params=params)

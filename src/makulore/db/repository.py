@@ -12,11 +12,13 @@ import secrets
 import sqlite3
 import uuid
 from collections.abc import Iterable, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
+from urllib.parse import quote
 
 from makulore.db.database import _SEARCH_INDEX_FTS_DDL, Database, is_legacy_fts_schema
 from makulore.models import (
+    ALL_LINT_CHECKS,
     AskHydratedHeading,
     AskHydratedRecord,
     AskHydratedTitle,
@@ -44,6 +46,12 @@ from makulore.models import (
     HeadingNode,
     IngestionPlan,
     LinkedTitleItem,
+    LintCategory,
+    LintCheckCode,
+    LintIssue,
+    LintReport,
+    LintSeverity,
+    LintThresholds,
     RecordSummary,
     RecordUpdate,
     RecordWithTitle,
@@ -5332,3 +5340,812 @@ class MakuloreRepository:
             if cur.rowcount == 0:
                 raise NotFoundError(f"Ask trace {ask_id!r} not found")
             return True
+
+    # ------------------------------------------------------------------
+    # Deterministic Knowledge Base Lint
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _lint_tokens(text: str) -> set[str]:
+        return set(re.findall(r"[^\W_]{3,}", (text or "").lower()))
+
+    @staticmethod
+    def _parse_iso_utc(raw: str | None) -> datetime | None:
+        cleaned = (raw or "").strip()
+        if not cleaned:
+            return None
+        try:
+            dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.astimezone(UTC)
+
+    def lint_kb(
+        self,
+        *,
+        folder_path: str | None = None,
+        title_ref: str | None = None,
+        severity: LintSeverity | None = None,
+        checks: Sequence[str] | None = None,
+        include_ask_gaps: bool = False,
+        bloated_heading: int = 15,
+        bloated_title: int = 40,
+        stale_days: int = 180,
+        duplicate_similarity: float = 0.65,
+        limit: int = 200,
+    ) -> LintReport:
+        """Run deterministic structural, link, record, and Q&A gap checks over the KB."""
+        clean_severity: LintSeverity | None = None
+        if severity is not None and severity.strip():
+            sev_val = severity.strip()
+            if sev_val not in {"warning", "info"}:
+                raise ValidationError(f"Unknown lint severity: {severity!r}")
+            clean_severity = sev_val  # type: ignore[assignment]
+
+        if (folder_path is not None and folder_path.strip()) and (
+            title_ref is not None and title_ref.strip()
+        ):
+            raise ValidationError("Specify either folder or title, not both")
+
+        valid_check_set = set(ALL_LINT_CHECKS)
+        if checks is not None:
+            cleaned_checks = [c.strip() for c in checks if c and c.strip()]
+            unknown = [c for c in cleaned_checks if c not in valid_check_set]
+            if unknown:
+                raise ValidationError(
+                    f"Unknown lint check(s): {', '.join(sorted(set(unknown)))}"
+                )
+            enabled_checks: set[str] = (
+                set(cleaned_checks) if cleaned_checks else set(ALL_LINT_CHECKS)
+            )
+        else:
+            enabled_checks = set(ALL_LINT_CHECKS)
+
+        thresholds = LintThresholds(
+            bloated_heading=bloated_heading,
+            bloated_title=bloated_title,
+            stale_days=stale_days,
+            duplicate_similarity=duplicate_similarity,
+        )
+        scoped_folder: str | None = None
+        scoped_title: str | None = None
+
+        with self.db.readonly() as conn:
+            all_active_title_rows = conn.execute(
+                "SELECT id, folder_path, slug, name, description FROM titles WHERE status = 'active' ORDER BY folder_path ASC, slug ASC"
+            ).fetchall()
+            total_active_titles_in_kb = len(all_active_title_rows)
+
+            if title_ref and title_ref.strip():
+                t_row = self._resolve_title_row(conn, title_ref)
+                if t_row is None:
+                    raise NotFoundError(f"Title {title_ref!r} not found")
+                if str(t_row["status"]) == "archived":
+                    raise ValidationError(
+                        f"Title {full_title_path(t_row['folder_path'], t_row['slug'])!r} is archived"
+                    )
+                scoped_title = full_title_path(t_row["folder_path"], t_row["slug"])
+                scoped_titles = [t_row]
+            elif folder_path is not None and folder_path.strip():
+                norm_folder = normalize_folder_path(folder_path)
+                if norm_folder:
+                    if not self._folder_exists(
+                        conn, norm_folder, allow_root=False, active_only=True
+                    ):
+                        raise NotFoundError(f"Folder {norm_folder!r} not found")
+                    scoped_folder = norm_folder
+                    f_sql, f_params = _folder_subtree_filter("folder_path", norm_folder)
+                    scoped_titles = conn.execute(
+                        f"SELECT id, folder_path, slug, name, description FROM titles WHERE status = 'active' AND {f_sql} ORDER BY folder_path ASC, slug ASC",
+                        f_params,
+                    ).fetchall()
+                else:
+                    scoped_titles = list(all_active_title_rows)
+            else:
+                scoped_titles = list(all_active_title_rows)
+
+            scoped_title_ids = [str(r["id"]) for r in scoped_titles]
+            scoped_title_meta: dict[str, tuple[str, str, str, str]] = {
+                str(r["id"]): (
+                    str(r["folder_path"]),
+                    full_title_path(r["folder_path"], r["slug"]),
+                    str(r["name"]),
+                    str(r["description"] or ""),
+                )
+                for r in scoped_titles
+            }
+
+            issues: list[LintIssue] = []
+
+            def add_issue(
+                code: LintCheckCode,
+                category: LintCategory,
+                severity: LintSeverity,
+                message: str,
+                *,
+                suggestion: str = "",
+                url: str = "",
+                folder_path_val: str | None = None,
+                title_id: str | None = None,
+                title_full_path: str | None = None,
+                heading_id: str | None = None,
+                heading_path: list[str] | None = None,
+                record_uuid: str | None = None,
+                source_uuid: str | None = None,
+                ask_id: str | None = None,
+                metadata: dict[str, Any] | None = None,
+            ) -> None:
+                issues.append(
+                    LintIssue(
+                        code=code,
+                        category=category,
+                        severity=severity,
+                        message=message,
+                        suggestion=suggestion,
+                        url=url,
+                        folder_path=folder_path_val,
+                        title_id=title_id,
+                        title_full_path=title_full_path,
+                        heading_id=heading_id,
+                        heading_path=heading_path or [],
+                        record_uuid=record_uuid,
+                        source_uuid=source_uuid,
+                        ask_id=ask_id,
+                        metadata=metadata or {},
+                    )
+                )
+
+            # Batch-load headings and records for scoped titles
+            h_rows = (
+                _fetch_in_chunks(
+                    conn,
+                    "SELECT id, title_id, parent_heading_id, name, sort_order FROM headings WHERE title_id IN ({placeholders}) ORDER BY sort_order ASC, created_at ASC",
+                    scoped_title_ids,
+                )
+                if scoped_title_ids
+                else []
+            )
+            headings_by_title: dict[str, list[sqlite3.Row]] = {}
+            h_parent_name_by_title: dict[str, dict[str, tuple[str | None, str]]] = {}
+            h_children_map: dict[str, dict[str | None, list[str]]] = {}
+            for hr in h_rows:
+                tid = str(hr["title_id"])
+                hid = str(hr["id"])
+                pid = str(hr["parent_heading_id"]) if hr["parent_heading_id"] else None
+                headings_by_title.setdefault(tid, []).append(hr)
+                h_parent_name_by_title.setdefault(tid, {})[hid] = (pid, str(hr["name"]))
+                h_children_map.setdefault(tid, {}).setdefault(pid, []).append(hid)
+            hpath_cache: dict[str, list[str]] = {}
+            for mapping in h_parent_name_by_title.values():
+                hpath_cache.update(_resolve_heading_paths(mapping))
+
+            active_rec_rows = (
+                _fetch_in_chunks(
+                    conn,
+                    "SELECT uuid, title_id, heading_id, source_id, content_md, updated_at FROM records WHERE status = 'active' AND title_id IN ({placeholders}) ORDER BY created_at ASC",
+                    scoped_title_ids,
+                )
+                if scoped_title_ids
+                else []
+            )
+            scanned_records = len(active_rec_rows)
+
+            active_recs_by_title: dict[str, list[sqlite3.Row]] = {}
+            active_recs_by_heading: dict[str, list[sqlite3.Row]] = {}
+            active_rec_by_uuid: dict[str, sqlite3.Row] = {}
+            for rr in active_rec_rows:
+                tid = str(rr["title_id"])
+                hid = str(rr["heading_id"])
+                ruuid = str(rr["uuid"])
+                active_recs_by_title.setdefault(tid, []).append(rr)
+                active_recs_by_heading.setdefault(hid, []).append(rr)
+                active_rec_by_uuid[ruuid] = rr
+
+            # Track active heading subtree membership (so empty headings aren't flagged as deep_heading)
+            headings_with_active_subtree: set[str] = set()
+            for tid in h_children_map:
+                parent_of = {
+                    hid: pid for hid, (pid, _) in h_parent_name_by_title.get(tid, {}).items()
+                }
+                leaf_hids = [
+                    str(hr["id"])
+                    for hr in headings_by_title.get(tid, [])
+                    if active_recs_by_heading.get(str(hr["id"]))
+                ]
+                headings_with_active_subtree.update(
+                    _collect_heading_ancestors(parent_of, leaf_hids)
+                )
+
+            # Precompute active link counts & archived-target links for scoped titles/records
+            outgoing_active_by_title: dict[str, int] = {}
+            incoming_active_by_title: dict[str, int] = {}
+            linked_targets_by_record: dict[str, set[str]] = {}
+            archived_link_rows: list[sqlite3.Row] = []
+
+            if scoped_title_ids and ({"orphan_title", "unlinked_title_mention", "archived_target_link"} & enabled_checks):
+                for lr in _fetch_in_chunks(
+                    conn,
+                    """
+                    SELECT rl.record_uuid, r.title_id AS source_title_id,
+                           t.id AS target_title_id, t.folder_path AS target_folder,
+                           t.slug AS target_slug, t.name AS target_name,
+                           t.status AS target_status
+                    FROM record_links rl
+                    JOIN records r ON r.uuid = rl.record_uuid
+                    JOIN titles t ON t.id = rl.target_title_id
+                    WHERE r.status = 'active' AND r.title_id IN ({placeholders})
+                    """,
+                    scoped_title_ids,
+                ):
+                    src_tid = str(lr["source_title_id"])
+                    tgt_tid = str(lr["target_title_id"])
+                    ruuid = str(lr["record_uuid"])
+                    if str(lr["target_status"]) == "active":
+                        outgoing_active_by_title[src_tid] = (
+                            outgoing_active_by_title.get(src_tid, 0) + 1
+                        )
+                        linked_targets_by_record.setdefault(ruuid, set()).add(tgt_tid)
+                    else:
+                        archived_link_rows.append(lr)
+
+                if "orphan_title" in enabled_checks:
+                    for ir in _fetch_in_chunks(
+                        conn,
+                        """
+                        SELECT rl.target_title_id, COUNT(*) AS c
+                        FROM record_links rl
+                        JOIN records r ON r.uuid = rl.record_uuid
+                        JOIN titles st ON st.id = r.title_id
+                        WHERE r.status = 'active'
+                          AND st.status = 'active'
+                          AND rl.target_title_id IN ({placeholders})
+                        GROUP BY rl.target_title_id
+                        """,
+                        scoped_title_ids,
+                    ):
+                        incoming_active_by_title[str(ir["target_title_id"])] = int(ir["c"])
+
+            # 1-6. Title & Heading structure checks + orphan_title
+            for tid in scoped_title_ids:
+                fp, fpath, tname, tdesc = scoped_title_meta[tid]
+                t_recs = active_recs_by_title.get(tid, [])
+                rec_count = len(t_recs)
+
+                if "missing_title_description" in enabled_checks and not tdesc.strip():
+                    add_issue(
+                        "missing_title_description",
+                        "structure",
+                        "warning",
+                        f"Title {fpath!r} has no routing description.",
+                        suggestion="Add a 1-2 sentence description so Stage 1 triage can route content accurately.",
+                        url=f"/manage/titles/{tid}/edit",
+                        folder_path_val=fp,
+                        title_id=tid,
+                        title_full_path=fpath,
+                    )
+                if "empty_title" in enabled_checks and rec_count == 0:
+                    add_issue(
+                        "empty_title",
+                        "structure",
+                        "info",
+                        f"Title {fpath!r} has no active records.",
+                        suggestion="Ingest content into this Title, or archive/delete it if no longer needed.",
+                        url=f"/kb/{fpath}",
+                        folder_path_val=fp,
+                        title_id=tid,
+                        title_full_path=fpath,
+                    )
+                if "bloated_title" in enabled_checks and rec_count > bloated_title:
+                    add_issue(
+                        "bloated_title",
+                        "structure",
+                        "info",
+                        f"Title {fpath!r} has {rec_count} active records (threshold: {bloated_title}).",
+                        suggestion="Consider splitting distinct subtopics into sibling Titles inside the same folder.",
+                        url=f"/kb/{fpath}?mode=manage",
+                        folder_path_val=fp,
+                        title_id=tid,
+                        title_full_path=fpath,
+                        metadata={"record_count": rec_count, "threshold": bloated_title},
+                    )
+                if (
+                    "orphan_title" in enabled_checks
+                    and rec_count > 0
+                    and total_active_titles_in_kb > 1
+                    and outgoing_active_by_title.get(tid, 0) == 0
+                    and incoming_active_by_title.get(tid, 0) == 0
+                ):
+                    add_issue(
+                        "orphan_title",
+                        "links",
+                        "info",
+                        f"Title {fpath!r} has no incoming or outgoing wiki links.",
+                        suggestion="Link related records to or from neighboring Titles to connect the knowledge graph.",
+                        url=f"/kb/{fpath}?mode=manage",
+                        folder_path_val=fp,
+                        title_id=tid,
+                        title_full_path=fpath,
+                    )
+
+                for hr in headings_by_title.get(tid, []):
+                    hid = str(hr["id"])
+                    hpath = hpath_cache.get(hid, [str(hr["name"])])
+                    h_recs = active_recs_by_heading.get(hid, [])
+                    h_count = len(h_recs)
+                    if "bloated_heading" in enabled_checks and h_count > bloated_heading:
+                        add_issue(
+                            "bloated_heading",
+                            "structure",
+                            "warning",
+                            f"Heading {' > '.join(hpath)!r} in {fpath!r} has {h_count} active records (threshold: {bloated_heading}).",
+                            suggestion="Split this heading into nested subheadings or move unrelated records to dedicated headings.",
+                            url=f"/kb/{fpath}?mode=manage#h-{hid}",
+                            folder_path_val=fp,
+                            title_id=tid,
+                            title_full_path=fpath,
+                            heading_id=hid,
+                            heading_path=hpath,
+                            metadata={"record_count": h_count, "threshold": bloated_heading},
+                        )
+                    if (
+                        "deep_heading" in enabled_checks
+                        and len(hpath) >= 4
+                        and hid in headings_with_active_subtree
+                    ):
+                        add_issue(
+                            "deep_heading",
+                            "structure",
+                            "info",
+                            f"Heading {' > '.join(hpath)!r} in {fpath!r} is nested {len(hpath)} levels deep.",
+                            suggestion="Flatten deep subheadings or promote large branches into their own Title.",
+                            url=f"/kb/{fpath}?mode=manage#h-{hid}",
+                            folder_path_val=fp,
+                            title_id=tid,
+                            title_full_path=fpath,
+                            heading_id=hid,
+                            heading_path=hpath,
+                            metadata={"depth": len(hpath)},
+                        )
+
+            # 3. empty_folder
+            if "empty_folder" in enabled_checks and scoped_title is None:
+                folder_rows = conn.execute(
+                    "SELECT path FROM folders WHERE path != '' ORDER BY path ASC"
+                ).fetchall()
+                for fr in folder_rows:
+                    fp = str(fr["path"])
+                    if scoped_folder is not None and not (
+                        fp == scoped_folder or fp.startswith(f"{scoped_folder}/")
+                    ):
+                        continue
+                    if self._count_folder_titles(conn, fp, active_only=True) == 0:
+                        add_issue(
+                            "empty_folder",
+                            "structure",
+                            "info",
+                            f"Folder {fp!r} contains no active Titles.",
+                            suggestion="Create a Title in this folder or delete the unused folder.",
+                            url=f"/manage/folders/edit?path={quote(fp, safe='')}",
+                            folder_path_val=fp,
+                        )
+
+            # 8. archived_target_link
+            if "archived_target_link" in enabled_checks and archived_link_rows:
+                for lr in archived_link_rows:
+                    ruuid = str(lr["record_uuid"])
+                    src_tid = str(lr["source_title_id"])
+                    src_fp, src_fpath, _, _ = scoped_title_meta[src_tid]
+                    rr = active_rec_by_uuid[ruuid]
+                    hid = str(rr["heading_id"])
+                    tgt_fpath = full_title_path(lr["target_folder"], lr["target_slug"])
+                    add_issue(
+                        "archived_target_link",
+                        "links",
+                        "warning",
+                        f"Record {ruuid[:8]} in {src_fpath!r} links to archived Title {tgt_fpath!r}.",
+                        suggestion="Review in Curate (Show active only off) and remove or retarget the link if the target stays archived.",
+                        url=f"/kb/{src_fpath}?mode=manage&active_only=0#rec-{ruuid}",
+                        folder_path_val=src_fp,
+                        title_id=src_tid,
+                        title_full_path=src_fpath,
+                        heading_id=hid,
+                        heading_path=hpath_cache.get(hid, []),
+                        record_uuid=ruuid,
+                        metadata={
+                            "target_title_id": str(lr["target_title_id"]),
+                            "target_title_path": tgt_fpath,
+                        },
+                    )
+
+            # 9. unlinked_title_mention
+            if (
+                "unlinked_title_mention" in enabled_checks
+                and active_rec_rows
+                and total_active_titles_in_kb > 1
+            ):
+                mention_targets: list[
+                    tuple[str, str, str, str, re.Pattern[str], re.Pattern[str] | None]
+                ] = []
+                for tr in all_active_title_rows:
+                    t_tid = str(tr["id"])
+                    t_fpath = full_title_path(tr["folder_path"], tr["slug"])
+                    t_name = str(tr["name"]).strip()
+                    fpath_lower = t_fpath.lower()
+                    name_lower = t_name.lower()
+                    path_re = re.compile(
+                        rf"(?<![a-z0-9_/-]){re.escape(t_fpath)}(?![a-z0-9_/-])",
+                        re.IGNORECASE,
+                    )
+                    name_re = (
+                        re.compile(rf"(?<!\w){re.escape(t_name)}(?!\w)", re.IGNORECASE)
+                        if len(t_name) >= 4
+                        else None
+                    )
+                    mention_targets.append(
+                        (t_tid, t_fpath, fpath_lower, name_lower, path_re, name_re)
+                    )
+
+                for rr in active_rec_rows:
+                    ruuid = str(rr["uuid"])
+                    src_tid = str(rr["title_id"])
+                    src_fp, src_fpath, _, _ = scoped_title_meta[src_tid]
+                    hid = str(rr["heading_id"])
+                    body = str(rr["content_md"] or "")
+                    body_lower = body.lower()
+                    already_linked = linked_targets_by_record.get(ruuid, set())
+                    for (
+                        t_tid,
+                        t_fpath,
+                        fpath_lower,
+                        name_lower,
+                        path_re,
+                        name_re,
+                    ) in mention_targets:
+                        if t_tid == src_tid or t_tid in already_linked:
+                            continue
+                        matched_text = ""
+                        if fpath_lower in body_lower:
+                            m_path = path_re.search(body)
+                            if m_path:
+                                matched_text = m_path.group(0)
+                        if not matched_text and name_re is not None and name_lower in body_lower:
+                            m_name = name_re.search(body)
+                            if m_name:
+                                matched_text = m_name.group(0)
+                        if matched_text:
+                            add_issue(
+                                "unlinked_title_mention",
+                                "links",
+                                "info",
+                                f"Record {ruuid[:8]} in {src_fpath!r} mentions {t_fpath!r} ({matched_text!r}) without a wiki link.",
+                                suggestion=f"Confirm if relevant and add {t_fpath!r} to Linked Titles.",
+                                url=f"/kb/{src_fpath}?mode=manage#rec-{ruuid}",
+                                folder_path_val=src_fp,
+                                title_id=src_tid,
+                                title_full_path=src_fpath,
+                                heading_id=hid,
+                                heading_path=hpath_cache.get(hid, []),
+                                record_uuid=ruuid,
+                                metadata={
+                                    "target_title_id": t_tid,
+                                    "target_title_path": t_fpath,
+                                    "matched_text": matched_text,
+                                },
+                            )
+
+            # 10. dangling_superseded
+            if "dangling_superseded" in enabled_checks and scoped_title_ids:
+                sup_rows = _fetch_in_chunks(
+                    conn,
+                    """
+                    SELECT uuid, title_id, heading_id, superseded_by_uuid
+                    FROM records
+                    WHERE status = 'superseded' AND title_id IN ({placeholders})
+                    """,
+                    scoped_title_ids,
+                )
+                seed_targets = sorted(
+                    {
+                        str(sr["superseded_by_uuid"])
+                        for sr in sup_rows
+                        if sr["superseded_by_uuid"]
+                    }
+                )
+                rec_cache: dict[str, tuple[str, str | None, str | None] | None] = {}
+                if seed_targets:
+                    target_rows = _fetch_in_chunks(
+                        conn,
+                        """
+                        SELECT r.uuid, r.status, r.superseded_by_uuid, t.status AS title_status
+                        FROM records r
+                        LEFT JOIN titles t ON t.id = r.title_id
+                        WHERE r.uuid IN ({placeholders})
+                        """,
+                        seed_targets,
+                    )
+                    for tr in target_rows:
+                        rec_cache[str(tr["uuid"])] = (
+                            str(tr["status"]),
+                            tr["superseded_by_uuid"],
+                            str(tr["title_status"])
+                            if tr["title_status"] is not None
+                            else None,
+                        )
+                    for tgt_uuid in seed_targets:
+                        rec_cache.setdefault(tgt_uuid, None)
+
+                for sr in sup_rows:
+                    ruuid = str(sr["uuid"])
+                    tid = str(sr["title_id"])
+                    fp, fpath, _, _ = scoped_title_meta[tid]
+                    hid = str(sr["heading_id"])
+                    sup_target = sr["superseded_by_uuid"]
+                    reason = ""
+                    if not sup_target:
+                        reason = "has no superseded_by_uuid target"
+                    else:
+                        curr = str(sup_target)
+                        visited = {ruuid}
+                        while True:
+                            if curr in visited:
+                                reason = f"forms a superseded_by_uuid cycle at {curr[:8]}"
+                                break
+                            visited.add(curr)
+                            if curr not in rec_cache:
+                                hop_row = conn.execute(
+                                    """
+                                    SELECT r.status, r.superseded_by_uuid, t.status AS title_status
+                                    FROM records r
+                                    LEFT JOIN titles t ON t.id = r.title_id
+                                    WHERE r.uuid = ?
+                                    """,
+                                    (curr,),
+                                ).fetchone()
+                                rec_cache[curr] = (
+                                    (
+                                        str(hop_row["status"]),
+                                        hop_row["superseded_by_uuid"],
+                                        str(hop_row["title_status"])
+                                        if hop_row["title_status"] is not None
+                                        else None,
+                                    )
+                                    if hop_row is not None
+                                    else None
+                                )
+                            entry = rec_cache[curr]
+                            if entry is None:
+                                reason = f"points to deleted record {curr[:8]}"
+                                break
+                            t_status, next_target, t_title_status = entry
+                            if t_status == "active":
+                                if t_title_status == "active":
+                                    break
+                                reason = (
+                                    f"points to record {curr[:8]} in non-active title"
+                                )
+                                break
+                            if t_status == "superseded":
+                                if not next_target:
+                                    reason = (
+                                        f"chain ends at superseded record {curr[:8]} "
+                                        "with no target"
+                                    )
+                                    break
+                                curr = str(next_target)
+                                continue
+                            reason = f"points to non-active record {curr[:8]}"
+                            break
+                    if reason:
+                        add_issue(
+                            "dangling_superseded",
+                            "records",
+                            "warning",
+                            f"Superseded record {ruuid[:8]} in {fpath!r} {reason}.",
+                            suggestion="Point superseded_by_uuid to the current active record or archive this superseded record.",
+                            url=f"/kb/{fpath}?mode=manage&active_only=0#rec-{ruuid}",
+                            folder_path_val=fp,
+                            title_id=tid,
+                            title_full_path=fpath,
+                            heading_id=hid,
+                            heading_path=hpath_cache.get(hid, []),
+                            record_uuid=ruuid,
+                            metadata={"superseded_by_uuid": sup_target},
+                        )
+
+            # 11. near_duplicate_records
+            if "near_duplicate_records" in enabled_checks and active_recs_by_heading:
+                for hid, h_recs in active_recs_by_heading.items():
+                    if len(h_recs) < 2:
+                        continue
+                    sample = h_recs[:60]
+                    tokenized = [
+                        (str(r["uuid"]), str(r["title_id"]), self._lint_tokens(str(r["content_md"])))
+                        for r in sample
+                    ]
+                    hpath = hpath_cache.get(hid, [])
+                    for i in range(len(tokenized)):
+                        u1, tid, tok1 = tokenized[i]
+                        if len(tok1) < 4:
+                            continue
+                        fp, fpath, _, _ = scoped_title_meta[tid]
+                        for j in range(i + 1, len(tokenized)):
+                            u2, _, tok2 = tokenized[j]
+                            if len(tok2) < 4:
+                                continue
+                            union_len = len(tok1 | tok2)
+                            if not union_len:
+                                continue
+                            sim = len(tok1 & tok2) / union_len
+                            if sim >= duplicate_similarity:
+                                rounded = round(sim, 3)
+                                add_issue(
+                                    "near_duplicate_records",
+                                    "records",
+                                    "warning",
+                                    f"Records {u1[:8]} and {u2[:8]} under {' > '.join(hpath)!r} in {fpath!r} have {int(round(sim * 100))}% token similarity.",
+                                    suggestion="Compare both records and merge or supersede the redundant one.",
+                                    url=f"/kb/{fpath}?mode=manage#rec-{u1}",
+                                    folder_path_val=fp,
+                                    title_id=tid,
+                                    title_full_path=fpath,
+                                    heading_id=hid,
+                                    heading_path=hpath,
+                                    record_uuid=u1,
+                                    metadata={
+                                        "other_record_uuid": u2,
+                                        "similarity": rounded,
+                                    },
+                                )
+
+            # 12. orphan_source
+            if "orphan_source" in enabled_checks and scoped_folder is None and scoped_title is None:
+                orphan_src_rows = conn.execute(
+                    """
+                    SELECT s.uuid, s.title, s.source_type, s.created_at
+                    FROM sources s
+                    WHERE NOT EXISTS (
+                        SELECT 1
+                        FROM records r
+                        JOIN titles t ON t.id = r.title_id
+                        WHERE r.source_id = s.uuid
+                          AND r.status = 'active'
+                          AND t.status = 'active'
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM sources child
+                        JOIN records cr ON cr.source_id = child.uuid
+                        JOIN titles ct ON ct.id = cr.title_id
+                        WHERE child.parent_source_uuid = s.uuid
+                          AND cr.status = 'active'
+                          AND ct.status = 'active'
+                    )
+                    ORDER BY s.created_at DESC
+                    """
+                ).fetchall()
+                for sr in orphan_src_rows:
+                    suuid = str(sr["uuid"])
+                    stitle = str(sr["title"] or suuid[:8])
+                    add_issue(
+                        "orphan_source",
+                        "records",
+                        "info",
+                        f"Source {stitle!r} ({suuid[:8]}) has no active linked records.",
+                        suggestion="Re-ingest useful knowledge or delete the unused source from Manage Sources.",
+                        url=f"/sources/{suuid}",
+                        source_uuid=suuid,
+                        metadata={"source_title": stitle, "source_type": str(sr["source_type"])},
+                    )
+
+            # 13. stale_record
+            if "stale_record" in enabled_checks and active_rec_rows:
+                now_dt = datetime.now(UTC)
+                stale_cutoff = now_dt - timedelta(days=stale_days)
+                for rr in active_rec_rows:
+                    raw_ts = str(rr["updated_at"] or "")
+                    dt = self._parse_iso_utc(raw_ts)
+                    if dt is not None and dt < stale_cutoff:
+                        ruuid = str(rr["uuid"])
+                        tid = str(rr["title_id"])
+                        fp, fpath, _, _ = scoped_title_meta[tid]
+                        hid = str(rr["heading_id"])
+                        age_days = (now_dt - dt).days
+                        add_issue(
+                            "stale_record",
+                            "records",
+                            "info",
+                            f"Record {ruuid[:8]} in {fpath!r} has not been updated in {age_days} days (threshold: {stale_days}).",
+                            suggestion="Verify this fact is still current or supersede it with newer documentation.",
+                            url=f"/kb/{fpath}?mode=manage#rec-{ruuid}",
+                            folder_path_val=fp,
+                            title_id=tid,
+                            title_full_path=fpath,
+                            heading_id=hid,
+                            heading_path=hpath_cache.get(hid, []),
+                            record_uuid=ruuid,
+                            metadata={"updated_at": raw_ts, "age_days": age_days},
+                        )
+
+            # 14. ask_knowledge_gap (admin only, unscoped)
+            if (
+                "ask_knowledge_gap" in enabled_checks
+                and include_ask_gaps
+                and scoped_folder is None
+                and scoped_title is None
+            ):
+                gap_rows = conn.execute(
+                    """
+                    SELECT id, question, feedback, step2_record_uuids_json, step2_record_quota, created_at
+                    FROM ask_traces
+                    WHERE feedback = 'bad'
+                       OR (step2_record_quota > 0 AND (step2_record_uuids_json = '[]' OR step2_record_uuids_json = ''))
+                    ORDER BY created_at DESC
+                    LIMIT 50
+                    """
+                ).fetchall()
+                for gr in gap_rows:
+                    aid = str(gr["id"])
+                    q_text = str(gr["question"])
+                    fb = str(gr["feedback"])
+                    rec_cnt = len(self._parse_json_str_list(gr["step2_record_uuids_json"]))
+                    if fb != "bad" and rec_cnt > 0:
+                        continue
+                    reason_lbl = (
+                        "bad feedback"
+                        if fb == "bad"
+                        else "0 retrieved records"
+                    )
+                    add_issue(
+                        "ask_knowledge_gap",
+                        "ask",
+                        "warning",
+                        f"Ask trace {aid[:8]} ({reason_lbl}): {truncate_text(q_text, 90)}",
+                        suggestion="Review the ask trace and ingest or clarify documentation covering this question.",
+                        url=f"/manage/asks/{aid}",
+                        ask_id=aid,
+                        metadata={
+                            "question": q_text,
+                            "feedback": fb,
+                            "step2_record_count": rec_cnt,
+                        },
+                    )
+
+        issues.sort(
+            key=lambda i: (
+                0 if i.severity == "warning" else 1,
+                i.category,
+                i.code,
+                i.folder_path or "",
+                i.title_full_path or "",
+                i.record_uuid or "",
+                i.source_uuid or "",
+                i.ask_id or "",
+            )
+        )
+        counts_by_severity: dict[str, int] = {"warning": 0, "info": 0}
+        counts_by_code: dict[str, int] = {}
+        for iss in issues:
+            counts_by_severity[iss.severity] = counts_by_severity.get(iss.severity, 0) + 1
+            counts_by_code[iss.code] = counts_by_code.get(iss.code, 0) + 1
+
+        filtered_issues = (
+            [i for i in issues if i.severity == clean_severity]
+            if clean_severity is not None
+            else issues
+        )
+        total_issues = len(filtered_issues)
+        truncated = total_issues > limit
+        return LintReport(
+            scoped_folder=scoped_folder,
+            scoped_title=scoped_title,
+            scanned_titles=len(scoped_titles),
+            scanned_records=scanned_records,
+            total_issues=total_issues,
+            truncated=truncated,
+            counts_by_severity=counts_by_severity,
+            counts_by_code=counts_by_code,
+            thresholds=thresholds,
+            issues=filtered_issues[:limit],
+        )

@@ -49,6 +49,8 @@ from makulore.models import (
     HeadingMoveRequest,
     HeadingReorderRequest,
     IngestionPlan,
+    LintReport,
+    LintSeverity,
     PasswordUpdate,
     RecordUpdate,
     RecordWithTitle,
@@ -1137,3 +1139,40 @@ def delete_ask_trace_endpoint(
 ) -> dict[str, str]:
     repo.delete_ask_trace(ask_id)
     return {"deleted": ask_id}
+
+
+@router.get("/lint", response_model=LintReport)
+def lint_kb_endpoint(
+    folder: str | None = Query(default=None),
+    title: str | None = Query(default=None),
+    severity: LintSeverity | None = Query(default=None),
+    checks: list[str] | None = Query(default=None),
+    bloated_heading: int | None = Query(default=None, ge=2, le=500),
+    bloated_title: int | None = Query(default=None, ge=2, le=2000),
+    stale_days: int | None = Query(default=None, ge=1, le=3650),
+    duplicate_similarity: float | None = Query(default=None, ge=0.2, le=1.0),
+    limit: int = Query(default=200, ge=1, le=1000),
+    repo: MakuloreRepository = Depends(get_repo),
+    config: ServerConfig = Depends(get_config),
+    user: UserPublic = Depends(require_author),
+) -> LintReport:
+    return repo.lint_kb(
+        folder_path=folder,
+        title_ref=title,
+        severity=severity,
+        checks=checks,
+        include_ask_gaps=(user.role == "admin"),
+        bloated_heading=(
+            bloated_heading if bloated_heading is not None else config.lint_bloated_heading
+        ),
+        bloated_title=(
+            bloated_title if bloated_title is not None else config.lint_bloated_title
+        ),
+        stale_days=stale_days if stale_days is not None else config.lint_stale_days,
+        duplicate_similarity=(
+            duplicate_similarity
+            if duplicate_similarity is not None
+            else config.lint_duplicate_similarity
+        ),
+        limit=limit,
+    )

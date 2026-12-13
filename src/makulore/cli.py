@@ -17,6 +17,7 @@ from pydantic import BaseModel
 from pydantic import ValidationError as PydanticValidationError
 from rich.console import Console
 from rich.markup import escape as rich_escape
+from rich.panel import Panel
 from rich.table import Table
 
 from makulore.client.api_client import MakuloreClient
@@ -1084,11 +1085,11 @@ def users_token_revoke(token_id: str = typer.Argument(..., help="Token ID to rev
 
 def _resolve_single_skill_path(skill: str) -> Path:
     if not skill.strip() or skill.strip().lower() == "all":
-        _fail("Specify a single skill name (ingest or ask), not 'all' or blank.")
+        _fail("Specify a single skill name (ingest, ask, or lint), not 'all' or blank.")
     try:
         resolved = resolve_skill_names([skill])
         if len(resolved) != 1:
-            _fail("Specify a single skill name (ingest or ask).")
+            _fail("Specify a single skill name (ingest, ask, or lint).")
     except ValueError as exc:
         _fail(str(exc))
     return find_skill_path(resolved[0])
@@ -1096,7 +1097,7 @@ def _resolve_single_skill_path(skill: str) -> Path:
 
 @skill_app.command("path")
 def skill_path(
-    skill: str = typer.Option("makulore-ingest", "--skill", help="Skill name: ingest|ask|makulore-ingest|makulore-ask"),
+    skill: str = typer.Option("makulore-ingest", "--skill", help="Skill name: ingest|ask|lint|makulore-ingest|makulore-ask|makulore-lint"),
 ) -> None:
     """Print the filesystem path to a bundled SKILL.md."""
     _safe_echo(str(_resolve_single_skill_path(skill)))
@@ -1104,7 +1105,7 @@ def skill_path(
 
 @skill_app.command("print")
 def skill_print(
-    skill: str = typer.Option("makulore-ingest", "--skill", help="Skill name: ingest|ask|makulore-ingest|makulore-ask"),
+    skill: str = typer.Option("makulore-ingest", "--skill", help="Skill name: ingest|ask|lint|makulore-ingest|makulore-ask|makulore-lint"),
 ) -> None:
     """Print the full contents of a bundled SKILL.md."""
     path = _resolve_single_skill_path(skill)
@@ -1118,7 +1119,7 @@ def skill_install_cmd(
     skill: list[str] | None = typer.Option(
         None,
         "--skill",
-        help="Skill(s) to install: all, ingest (makulore-ingest), ask (makulore-ask) (repeatable; default: all)",
+        help="Skill(s) to install: all, ingest (makulore-ingest), ask (makulore-ask), lint (makulore-lint) (repeatable; default: all)",
     ),
     agent: list[str] | None = typer.Option(
         None,
@@ -1420,3 +1421,64 @@ def ask_delete_cmd(
     with _api_client() as client:
         res = client.delete_ask_trace(ask_id)
     console.print(f"Deleted: {rich_escape(str(res))}")
+
+
+@app.command("lint")
+def lint_cmd(
+    folder: str | None = typer.Option(None, "--folder", help="Limit lint to a folder subtree"),
+    title: str | None = typer.Option(None, "--title", help="Limit lint to a single Title ID or path"),
+    severity: str | None = typer.Option(None, "--severity", help="Filter by severity ('warning' or 'info')"),
+    check: list[str] | None = typer.Option(None, "--check", help="Filter specific check code (repeatable)"),
+    bloated_heading: int | None = typer.Option(None, "--bloated-heading", min=2, max=500, help="Override bloated heading threshold"),
+    bloated_title: int | None = typer.Option(None, "--bloated-title", min=2, max=2000, help="Override bloated title threshold"),
+    stale_days: int | None = typer.Option(None, "--stale-days", min=1, max=3650, help="Override stale record threshold (days)"),
+    duplicate_similarity: float | None = typer.Option(None, "--duplicate-similarity", min=0.2, max=1.0, help="Override near-duplicate token Jaccard threshold"),
+    limit: int = typer.Option(200, "--limit", min=1, max=1000, help="Maximum issues to return"),
+    json_out: bool = typer.Option(False, "--json", help="Emit compact JSON output"),
+) -> None:
+    """Run deterministic structural, link, record, and Q&A gap checks across the KB."""
+    with _api_client() as client:
+        report = client.lint_kb(
+            folder=folder,
+            title=title,
+            severity=severity,
+            checks=check,
+            bloated_heading=bloated_heading,
+            bloated_title=bloated_title,
+            stale_days=stale_days,
+            duplicate_similarity=duplicate_similarity,
+            limit=limit,
+        )
+    if json_out:
+        console.print_json(json.dumps(report.to_compact_dict()))
+        return
+
+    summary = (
+        f"[bold]Scanned:[/bold] {report.scanned_titles} title(s), {report.scanned_records} record(s)\n"
+        f"[bold]Issues:[/bold] {report.total_issues} "
+        f"(warnings: {report.counts_by_severity.get('warning', 0)}, "
+        f"info: {report.counts_by_severity.get('info', 0)})"
+    )
+    if report.truncated:
+        summary += f"\n[dim]Showing first {len(report.issues)} of {report.total_issues} issues.[/dim]"
+    console.print(Panel.fit(summary, title="Makulore KB Lint"))
+
+    if not report.issues:
+        console.print("[green]No lint issues found.[/green]")
+        return
+
+    table = Table(show_header=True, header_style="bold")
+    table.add_column("Sev", width=7)
+    table.add_column("Code", style="cyan")
+    table.add_column("Target")
+    table.add_column("Message")
+    for iss in report.issues:
+        sev_label = "[yellow]warning[/yellow]" if iss.severity == "warning" else "[blue]info[/blue]"
+        target_lbl = iss.title_full_path or iss.folder_path or (
+            f"src:{iss.source_uuid[:8]}" if iss.source_uuid else (f"ask:{iss.ask_id[:8]}" if iss.ask_id else "-")
+        )
+        msg_text = rich_escape(iss.message)
+        if iss.suggestion:
+            msg_text += f"\n[dim]{rich_escape(iss.suggestion)}[/dim]"
+        table.add_row(sev_label, rich_escape(iss.code), rich_escape(target_lbl), msg_text)
+    console.print(table)

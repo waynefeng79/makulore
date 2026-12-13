@@ -10,6 +10,7 @@ from makulore.db.database import Database
 from makulore.db.repository import ConflictError, MakuloreRepository, NotFoundError, ValidationError
 from makulore.markdown_sync.renderer import MarkdownSyncManager, render_markdown_to_html
 from makulore.models import (
+    AskTraceUpdate,
     CommitEntryPayload,
     CommitRequest,
     FolderUpsert,
@@ -1865,3 +1866,284 @@ def test_relational_record_links_lifecycle_archive_rename_delete(tmp_path: Path)
     assert r"[TrailingSlash\\\\](/kb/eng/trailing-slash)" in pay_md_slash
     assert r"[Edge Case \[v1\] \\](/kb/eng/edge-case-v1)" in pay_md_slash
     assert all(td.backlinks == [] for td in repo.list_active_title_details())
+
+
+def test_lint_kb_deterministic_checks_scoping_and_thresholds(tmp_path: Path) -> None:
+    """Exercise all 14 deterministic lint checks, folder/title scoping, thresholds, and limit/truncation."""
+    from datetime import UTC, datetime, timedelta
+
+    repo, _ = _setup_repo(tmp_path)
+
+    # Folders: empty explicit folder 'unused-folder' + populated 'eng' and 'ops'
+    repo.upsert_folder(FolderUpsert(path="unused-folder", description="Idle"))
+    repo.upsert_folder(FolderUpsert(path="eng", description="Engineering"))
+    repo.upsert_folder(FolderUpsert(path="ops", description="Operations"))
+
+    # Titles: missing description, empty, bloated heading/title, deep heading, orphan, archived target
+    t_no_desc = repo.create_title(TitleCreate(folder_path="eng", name="Auth Service", description=""))
+    repo.create_title(
+        TitleCreate(folder_path="eng", name="Empty Guide", description="Has no records")
+    )
+    t_orphan = repo.create_title(
+        TitleCreate(folder_path="ops", name="Isolated Ops", description="No links")
+    )
+    t_archived = repo.create_title(
+        TitleCreate(folder_path="ops", name="Old Wiki", description="Deprecated")
+    )
+
+    # Sources: active direct source, parent+child attachment source, completely orphan source
+    src_main = repo.create_source(
+        source_type="url",
+        title="Main Doc",
+        canonical_url="https://example.com/main",
+        ingested_by="alice",
+    )
+    src_parent = repo.create_source(
+        source_type="url",
+        title="Email Thread",
+        canonical_url="https://example.com/email",
+        ingested_by="alice",
+    )
+    src_att = repo.create_source(
+        source_type="file",
+        title="att.pdf",
+        original_filename="att.pdf",
+        stored_relpath="x/att.pdf",
+        sha256="a" * 64,
+        parent_source_uuid=src_parent.uuid,
+        ingested_by="alice",
+    )
+    src_orphan = repo.create_source(
+        source_type="url",
+        title="Unused Ref",
+        canonical_url="https://example.com/unused",
+        ingested_by="alice",
+    )
+
+    # Commit records triggering bloated_heading/title, deep_heading, near_duplicate_records,
+    # unlinked_title_mention, archived_target_link, child-attachment non-orphan, dangling_superseded, stale_record
+    commit_res, _ = repo.commit_ingestion(
+        CommitRequest(
+            primary_source_uuid=src_main.uuid,
+            entries=[
+                CommitEntryPayload(
+                    title_ref=t_no_desc.id,
+                    heading_path=["L1", "L2", "L3", "L4"],
+                    content_md="**Rate limiter settings**\n\nAllows 100 requests per second per tenant across Isolated Ops clusters.",
+                    source_uuid=src_main.uuid,
+                    linked_title_refs=[t_archived.id],
+                ),
+                CommitEntryPayload(
+                    title_ref=t_no_desc.id,
+                    heading_path=["L1", "L2", "L3", "L4"],
+                    content_md="**Rate limiter settings**\n\nAllows 100 requests per second per tenant across production clusters.",
+                    source_uuid=src_att.uuid,
+                ),
+                CommitEntryPayload(
+                    title_ref=t_no_desc.id,
+                    heading_path=["L1", "L2", "L3", "L4"],
+                    content_md="**Token expiry**\n\nAccess tokens expire after 15 minutes.",
+                    source_uuid=src_main.uuid,
+                ),
+                CommitEntryPayload(
+                    title_ref=t_orphan.id,
+                    heading_path=["Runbook"],
+                    content_md="**Standalone step**\n\nRestart worker process on maintenance alert.",
+                    source_uuid=src_main.uuid,
+                ),
+            ],
+        ),
+        ingested_by="alice",
+    )
+    rec_first = commit_res.created_records[0]
+    rec_third = commit_res.created_records[2]
+
+    # Archive target title so rec_first now triggers archived_target_link
+    repo.update_title(t_archived.id, TitleUpdate(status="archived"))
+
+    # Create a dangling superseded record (superseded_by_uuid=None) and backdate rec_third as stale
+    with repo.db.connection() as conn:
+        old_ts = (datetime.now(UTC) - timedelta(days=240)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        conn.execute(
+            "UPDATE records SET updated_at = ? WHERE uuid = ?",
+            (old_ts, rec_third.uuid),
+        )
+        conn.execute(
+            """
+            INSERT INTO records (uuid, title_id, heading_id, source_id, content_md, locator, status, superseded_by_uuid, ingested_by, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, '', 'superseded', NULL, 'alice', ?, ?)
+            """,
+            ("dangling-sup-1", t_no_desc.id, rec_first.heading_id, src_main.uuid, "Old fact", old_ts, old_ts),
+        )
+
+    # Create ask_traces: 1 bad feedback trace
+    prep = repo.ask_prepare("How do workers handle retries?", asked_by="bob")
+    repo.update_ask_trace(
+        prep.ask_id,
+        AskTraceUpdate(feedback="bad", feedback_note="Missing"),
+        actor="bob",
+        is_admin=False,
+    )
+
+    # Full admin lint with small thresholds to fire all 14 checks
+    report = repo.lint_kb(
+        include_ask_gaps=True,
+        bloated_heading=2,
+        bloated_title=2,
+        stale_days=90,
+        duplicate_similarity=0.5,
+    )
+    found_codes = {iss.code for iss in report.issues}
+    expected_all = {
+        "missing_title_description",
+        "empty_title",
+        "empty_folder",
+        "bloated_heading",
+        "bloated_title",
+        "deep_heading",
+        "orphan_title",
+        "archived_target_link",
+        "unlinked_title_mention",
+        "dangling_superseded",
+        "near_duplicate_records",
+        "orphan_source",
+        "stale_record",
+        "ask_knowledge_gap",
+    }
+    assert found_codes == expected_all
+
+    # Parent source of an active child attachment is NOT flagged as orphan_source; unused source IS flagged
+    orphan_src_ids = {iss.source_uuid for iss in report.issues if iss.code == "orphan_source"}
+    assert src_orphan.uuid in orphan_src_ids
+    assert src_parent.uuid not in orphan_src_ids
+
+    # Folder scoping excludes empty_folder outside 'ops', orphan_source, and ask_knowledge_gap
+    ops_report = repo.lint_kb(folder_path="ops", include_ask_gaps=True)
+    assert ops_report.scoped_folder == "ops"
+    assert ops_report.scanned_titles == 1
+    assert {iss.code for iss in ops_report.issues} == {"orphan_title"}
+
+    # Title scoping + custom higher thresholds clears bloated_* and stale_record
+    auth_report = repo.lint_kb(
+        title_ref="eng/auth-service",
+        bloated_heading=10,
+        bloated_title=10,
+        stale_days=365,
+        duplicate_similarity=0.99,
+    )
+    auth_codes = {iss.code for iss in auth_report.issues}
+    assert "bloated_heading" not in auth_codes
+    assert "bloated_title" not in auth_codes
+    assert "stale_record" not in auth_codes
+    assert "near_duplicate_records" not in auth_codes
+
+    # Truncation preserves accurate total_issues & counts
+    limited = repo.lint_kb(include_ask_gaps=True, bloated_heading=2, bloated_title=2, limit=3)
+    assert limited.truncated is True
+    assert len(limited.issues) == 3
+    assert limited.total_issues > 3
+
+    # Unknown check raises ValidationError; include_ask_gaps=False hides ask gaps
+    with pytest.raises(ValidationError, match="Unknown lint check"):
+        repo.lint_kb(checks=["no_such_check"])
+    author_report = repo.lint_kb(include_ask_gaps=False)
+    assert "ask_knowledge_gap" not in {iss.code for iss in author_report.issues}
+
+
+def test_lint_kb_chains_severity_scope_conflict_and_unicode(tmp_path: Path) -> None:
+    """Verify multi-hop supersede chains, pre-limit severity filter, scope conflict check, and Unicode tokens."""
+    repo, _ = _setup_repo(tmp_path)
+    t_eng = repo.create_title(
+        TitleCreate(folder_path="eng", name="Deploy Guide", description="Deployment steps")
+    )
+    src = repo.create_source(
+        source_type="url",
+        title="Deploy Doc",
+        canonical_url="https://example.com/deploy",
+        ingested_by="alice",
+    )
+    com, _ = repo.commit_ingestion(
+        CommitRequest(
+            primary_source_uuid=src.uuid,
+            entries=[
+                CommitEntryPayload(
+                    title_ref=t_eng.id,
+                    heading_path=["SSL"],
+                    content_md="**Déploiement sécurisé**\n\nConfigurer certificat numérique interne pour production.",
+                    source_uuid=src.uuid,
+                ),
+                CommitEntryPayload(
+                    title_ref=t_eng.id,
+                    heading_path=["SSL"],
+                    content_md="**Déploiement sécurisé**\n\nConfigurer certificat numérique interne pour staging.",
+                    source_uuid=src.uuid,
+                ),
+                CommitEntryPayload(
+                    title_ref=t_eng.id,
+                    heading_path=["Chain"],
+                    content_md="**Current Fact**\n\nLatest value v3.",
+                    source_uuid=src.uuid,
+                ),
+                CommitEntryPayload(
+                    title_ref=t_eng.id,
+                    heading_path=["Chain"],
+                    content_md="**Archived Target**\n\nWill be archived.",
+                    source_uuid=src.uuid,
+                ),
+            ],
+        ),
+        ingested_by="alice",
+    )
+    rec_active = com.created_records[2]
+    rec_arch = com.created_records[3]
+    repo.update_record(rec_arch.uuid, RecordUpdate(status="archived"), actor="alice")
+
+    # Add multi-hop valid chain (hop-a -> hop-b -> rec_active), dead-end chain (dead-a -> dead-b -> NULL),
+    # archived target (arch-a -> rec_arch), and 2-node cycle (cyc-a <-> cyc-b).
+    with repo.db.connection() as conn:
+        now_ts = "2026-12-01T00:00:00Z"
+        rows = [
+            ("hop-b", t_eng.id, rec_active.heading_id, src.uuid, "Old v2", "superseded", rec_active.uuid),
+            ("hop-a", t_eng.id, rec_active.heading_id, src.uuid, "Old v1", "superseded", "hop-b"),
+            ("dead-b", t_eng.id, rec_active.heading_id, src.uuid, "Dead end", "superseded", None),
+            ("dead-a", t_eng.id, rec_active.heading_id, src.uuid, "Points to dead end", "superseded", "dead-b"),
+            ("arch-a", t_eng.id, rec_active.heading_id, src.uuid, "Points to archived", "superseded", rec_arch.uuid),
+            ("cyc-a", t_eng.id, rec_active.heading_id, src.uuid, "Cycle A", "superseded", None),
+            ("cyc-b", t_eng.id, rec_active.heading_id, src.uuid, "Cycle B", "superseded", "cyc-a"),
+        ]
+        for r_uuid, tid, hid, sid, md, st, sup_tgt in rows:
+            conn.execute(
+                """
+                INSERT INTO records (uuid, title_id, heading_id, source_id, content_md, locator, status, superseded_by_uuid, ingested_by, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, '', ?, ?, 'alice', ?, ?)
+                """,
+                (r_uuid, tid, hid, sid, md, st, sup_tgt, now_ts, now_ts),
+            )
+        conn.execute(
+            "UPDATE records SET superseded_by_uuid = 'cyc-b' WHERE uuid = 'cyc-a'"
+        )
+
+    # Multi-hop active chain is valid; dead-end, archived-target, and cycle are flagged
+    sup_report = repo.lint_kb(checks=["dangling_superseded"])
+    flagged_uuids = {iss.record_uuid for iss in sup_report.issues}
+    assert "hop-a" not in flagged_uuids
+    assert "hop-b" not in flagged_uuids
+    assert {"dead-a", "dead-b", "arch-a", "cyc-a", "cyc-b"} <= flagged_uuids
+
+    # Unicode accented words participate in near_duplicate_records
+    dup_report = repo.lint_kb(checks=["near_duplicate_records"], duplicate_similarity=0.5)
+    assert len(dup_report.issues) == 1
+
+    # Severity filtering applies before limit truncation while preserving summary counts
+    info_only = repo.lint_kb(severity="info", limit=1, bloated_title=2, duplicate_similarity=0.5)
+    assert info_only.counts_by_severity["warning"] > 0
+    assert info_only.counts_by_severity["info"] > 0
+    assert len(info_only.issues) == 1
+    assert info_only.issues[0].severity == "info"
+
+    with pytest.raises(ValidationError, match="Unknown lint severity"):
+        repo.lint_kb(severity="critical")  # type: ignore[arg-type]
+
+    # Passing both folder and title raises ValidationError
+    with pytest.raises(ValidationError, match="either folder or title"):
+        repo.lint_kb(folder_path="eng", title_ref="eng/deploy-guide")

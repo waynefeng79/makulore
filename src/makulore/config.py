@@ -36,6 +36,10 @@ class ServerConfig(BaseModel):
     trust_proxy_headers: bool = False
     ask_hit_quota: int = Field(default=20, ge=1, le=100)
     ask_record_quota: int = Field(default=40, ge=1, le=500)
+    lint_bloated_heading: int = Field(default=15, ge=2, le=500)
+    lint_bloated_title: int = Field(default=40, ge=2, le=2000)
+    lint_stale_days: int = Field(default=180, ge=1, le=3650)
+    lint_duplicate_similarity: float = Field(default=0.65, ge=0.2, le=1.0)
 
     @field_validator("port")
     @classmethod
@@ -124,11 +128,18 @@ class ServerConfig(BaseModel):
         for env_name, cfg_key in (
             ("MAKULORE_ASK_HIT_QUOTA", "ask_hit_quota"),
             ("MAKULORE_ASK_RECORD_QUOTA", "ask_record_quota"),
+            ("MAKULORE_LINT_BLOATED_HEADING", "lint_bloated_heading"),
+            ("MAKULORE_LINT_BLOATED_TITLE", "lint_bloated_title"),
+            ("MAKULORE_LINT_STALE_DAYS", "lint_stale_days"),
         ):
             if overrides.get(cfg_key) is None:
                 raw_q = os.environ.get(env_name, "").strip()
                 if raw_q:
                     data[cfg_key] = int(raw_q)
+        if overrides.get("lint_duplicate_similarity") is None:
+            raw_sim = os.environ.get("MAKULORE_LINT_DUPLICATE_SIMILARITY", "").strip()
+            if raw_sim:
+                data["lint_duplicate_similarity"] = float(raw_sim)
         for key, value in overrides.items():
             if value is not None:
                 data[key] = value

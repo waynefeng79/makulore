@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,7 @@ from makulore.markdown_sync.renderer import (
     render_markdown_to_html,
 )
 from makulore.models import (
+    ALL_LINT_CHECKS,
     AskFeedback,
     AskTraceUpdate,
     CurationEvent,
@@ -35,6 +37,8 @@ from makulore.models import (
     FolderTreeNode,
     FolderUpsert,
     HeadingNode,
+    LintReport,
+    LintThresholds,
     RecordUpdate,
     TitleCatalogItem,
     TitleCreate,
@@ -1761,3 +1765,159 @@ def delete_ask_trace_submit(
     if target_path == f"/manage/asks/{ask_id}":
         safe_target = "/manage/asks"
     return _redirect(safe_target, "/manage/asks", msg="Ask trace deleted")
+
+
+def _parse_num_override(
+    raw: str,
+    *,
+    default: int | float,
+    min_val: int | float,
+    max_val: int | float,
+    label: str,
+    as_int: bool,
+) -> int | float:
+    cleaned = raw.strip()
+    if not cleaned:
+        return default
+    try:
+        val: int | float = int(cleaned) if as_int else float(cleaned)
+    except ValueError as exc:
+        kind = "an integer" if as_int else "a number"
+        raise ValidationError(f"{label} must be {kind}") from exc
+    if not as_int and not math.isfinite(float(val)):
+        raise ValidationError(f"{label} must be a finite number")
+    if not min_val <= val <= max_val:
+        raise ValidationError(f"{label} must be between {min_val} and {max_val}")
+    return val
+
+
+def _parse_int_override(
+    raw: str, *, default: int, min_val: int, max_val: int, label: str
+) -> int:
+    return int(
+        _parse_num_override(
+            raw,
+            default=default,
+            min_val=min_val,
+            max_val=max_val,
+            label=label,
+            as_int=True,
+        )
+    )
+
+
+def _parse_float_override(
+    raw: str, *, default: float, min_val: float, max_val: float, label: str
+) -> float:
+    return float(
+        _parse_num_override(
+            raw,
+            default=default,
+            min_val=min_val,
+            max_val=max_val,
+            label=label,
+            as_int=False,
+        )
+    )
+
+
+@router.get("/manage/lint", response_class=HTMLResponse)
+def manage_lint_page(
+    request: Request,
+    folder: str = Query(default=""),
+    title: str = Query(default=""),
+    severity: str = Query(default=""),
+    check: str = Query(default=""),
+    bloated_heading: str = Query(default=""),
+    bloated_title: str = Query(default=""),
+    stale_days: str = Query(default=""),
+    duplicate_similarity: str = Query(default=""),
+    user: UserPublic | None = Depends(get_current_user_optional),
+    repo: MakuloreRepository = Depends(get_repo),
+    config: ServerConfig = Depends(get_config),
+) -> Response:
+    if (redir := _require_web_author_page(request, user)) is not None:
+        return redir
+
+    catalog, folders = repo.get_navigation_data()
+    error_msg = ""
+    report: LintReport | None = None
+    clean_sev = severity.strip() if severity.strip() in {"warning", "info"} else ""
+    try:
+        bh_val = _parse_int_override(
+            bloated_heading,
+            default=config.lint_bloated_heading,
+            min_val=2,
+            max_val=500,
+            label="Bloated heading threshold",
+        )
+        bt_val = _parse_int_override(
+            bloated_title,
+            default=config.lint_bloated_title,
+            min_val=2,
+            max_val=2000,
+            label="Bloated title threshold",
+        )
+        sd_val = _parse_int_override(
+            stale_days,
+            default=config.lint_stale_days,
+            min_val=1,
+            max_val=3650,
+            label="Stale days threshold",
+        )
+        ds_val = _parse_float_override(
+            duplicate_similarity,
+            default=config.lint_duplicate_similarity,
+            min_val=0.2,
+            max_val=1.0,
+            label="Duplicate similarity threshold",
+        )
+        report = repo.lint_kb(
+            folder_path=folder or None,
+            title_ref=title or None,
+            severity=clean_sev or None,  # type: ignore[arg-type]
+            checks=[check] if check.strip() else None,
+            include_ask_gaps=(user is not None and user.role == "admin"),
+            bloated_heading=bh_val,
+            bloated_title=bt_val,
+            stale_days=sd_val,
+            duplicate_similarity=ds_val,
+        )
+    except (NotFoundError, ValidationError) as exc:
+        error_msg = str(exc)
+
+    displayed_issues = report.issues if report is not None else []
+    available_checks = [
+        c
+        for c in ALL_LINT_CHECKS
+        if c != "ask_knowledge_gap" or (user is not None and user.role == "admin")
+    ]
+    ctx = _base_context(
+        request,
+        user,
+        page_title="Knowledge Base Lint - Makulore",
+        catalog=catalog,
+        folders=folders,
+        extra={
+            "report": report,
+            "displayed_issues": displayed_issues,
+            "folder_options": [f.path for f in folders if f.path],
+            "available_checks": available_checks,
+            "filter_folder": folder.strip(),
+            "filter_title": title.strip(),
+            "filter_severity": clean_sev,
+            "filter_check": check.strip(),
+            "bloated_heading_val": bloated_heading.strip(),
+            "bloated_title_val": bloated_title.strip(),
+            "stale_days_val": stale_days.strip(),
+            "duplicate_similarity_val": duplicate_similarity.strip(),
+            "default_thresholds": LintThresholds(
+                bloated_heading=config.lint_bloated_heading,
+                bloated_title=config.lint_bloated_title,
+                stale_days=config.lint_stale_days,
+                duplicate_similarity=config.lint_duplicate_similarity,
+            ),
+            "error": error_msg,
+        },
+    )
+    return templates.TemplateResponse(request, "manage_lint.html", ctx)

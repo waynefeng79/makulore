@@ -7,7 +7,7 @@
 - **Thin Server + SQLite Single Source of Truth**: FastAPI + SQLite (`WAL` + `FTS5`) stores Sources, Folders, Titles, nested Headings, UUID-tracked Records, and a per-Title/per-Record Curation History diff audit log, with role-based access control (`reader`, `author`, `admin`).
 - **One-Way Markdown Folder Tree & Archiving**: Every active Title maps to `<data_dir>/kb/<folder_path>/<slug>.md` and is regenerated automatically from SQLite on every mutation, then rendered as HTML in the Web UI with clickable Source links and drag-and-drop TOC heading organization. Titles can also be archived (hiding them from sidebar/search/ingestion and removing `.md` files) and restored losslessly.
 - **Multi-Format Local, Clipboard, Outlook & Web Ingestion**: Supports `.msg`, `.eml` (with attachment extraction as linked child Sources), Classic Outlook COM (`outlook`), Teams/rich-HTML clipboard (`clipboard`), raw text (`- --text`), `.pdf`, `.docx`, `.xlsx`, `.pptx`, `.txt`, `.md`, `.json`, plus JIRA, Confluence, and generic web URLs (built-in fetchers or agent-fetched stdin mode).
-- **Coding-Agent-Driven Two-Stage Ingestion & Heading-First Q&A**: No LLM keys required on the server (with optional client-side Stage 1 triage via `jev` or `google`). Coding agents use `makulore` CLI or `makulore mcp` + the bundled skills (`makulore-ingest` for ingestion and `makulore-ask` for traced Q&A with user feedback).
+- **Coding-Agent-Driven Two-Stage Ingestion, Heading-First Q&A & KB Lint**: No LLM keys required on the server (with optional client-side Stage 1 triage via `jev` or `google`). Coding agents use `makulore` CLI or `makulore mcp` + the bundled skills (`makulore-ingest` for ingestion, `makulore-ask` for traced Q&A with user feedback, and `makulore-lint` for structural & semantic KB health checks).
 
 ## Quickstart: Localhost Server
 
@@ -54,11 +54,11 @@ Each engineer installs `makulore` on `PATH`, points it at the localhost or team 
    # Or for localhost trusted mode:
    makulore config set --server http://127.0.0.1:8000 --user "<your-name>"
    ```
-3. **Install the coding-agent skills** (`makulore-ingest` and `makulore-ask`; supports Antigravity, Claude Code, GitHub Copilot, Codex, and Cursor):
+3. **Install the coding-agent skills** (`makulore-ingest`, `makulore-ask`, and `makulore-lint`; supports Antigravity, Claude Code, GitHub Copilot, Codex, and Cursor):
    ```bash
    makulore skill install
    ```
-   Useful flags: `--skill all|ingest|ask`, `--agent antigravity|claude|copilot|codex|cursor|agents|all`, `--scope global|project`, `--link`, `--force`. You can inspect a bundled path anytime via `makulore skill path --skill ingest|ask`.
+   Useful flags: `--skill all|ingest|ask|lint`, `--agent antigravity|claude|copilot|codex|cursor|agents|all`, `--scope global|project`, `--link`, `--force`. You can inspect a bundled path anytime via `makulore skill path --skill ingest|ask|lint`.
 4. **Install the MCP Server (recommended for low-latency agent Q&A)**:
    ```bash
    makulore mcp install

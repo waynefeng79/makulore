@@ -1105,3 +1105,114 @@ def test_makulore_ask_api_auth_rbac_quotas_and_traces(tmp_path: Path) -> None:
         ).status_code
         == 403
     )
+
+
+def test_lint_api_rbac_and_config_env_overrides(tmp_path: Path, monkeypatch) -> None:
+    """Verify GET /api/v1/lint RBAC, ServerConfig lint env overrides, and query overrides."""
+    monkeypatch.setenv("MAKULORE_DATA_DIR", str(tmp_path / "env_data"))
+    monkeypatch.setenv("MAKULORE_LINT_BLOATED_HEADING", "2")
+    monkeypatch.setenv("MAKULORE_LINT_BLOATED_TITLE", "3")
+    monkeypatch.setenv("MAKULORE_LINT_STALE_DAYS", "30")
+    monkeypatch.setenv("MAKULORE_LINT_DUPLICATE_SIMILARITY", "0.8")
+    cfg = ServerConfig.from_env(
+        auth_mode="token",
+        admin_user="admin",
+        admin_password="pw",
+        admin_token="mk_lint_admin",
+    )
+    assert cfg.lint_bloated_heading == 2
+    assert cfg.lint_bloated_title == 3
+    assert cfg.lint_stale_days == 30
+    assert cfg.lint_duplicate_similarity == 0.8
+
+    app = create_app(cfg)
+    client = TestClient(app)
+    admin_hdr = {"Authorization": "Bearer mk_lint_admin"}
+
+    u_author = client.post(
+        "/api/v1/users",
+        headers=admin_hdr,
+        json={"username": "alice", "display_name": "Alice", "role": "author"},
+    ).json()
+    author_tok = client.post(
+        f"/api/v1/users/{u_author['id']}/tokens", headers=admin_hdr, json={"name": "a"}
+    ).json()["token"]
+    author_hdr = {"Authorization": f"Bearer {author_tok}"}
+
+    u_reader = client.post(
+        "/api/v1/users",
+        headers=admin_hdr,
+        json={"username": "bob", "display_name": "Bob", "role": "reader"},
+    ).json()
+    reader_tok = client.post(
+        f"/api/v1/users/{u_reader['id']}/tokens", headers=admin_hdr, json={"name": "r"}
+    ).json()["token"]
+    reader_hdr = {"Authorization": f"Bearer {reader_tok}"}
+
+    # Reader blocked from /api/v1/lint
+    assert client.get("/api/v1/lint", headers=reader_hdr).status_code == 403
+
+    # Seed missing-description Title + 3 records under one heading + 1 zero-hit ask trace
+    t1 = client.post("/api/v1/titles", headers=admin_hdr, json={"folder_path": "eng", "name": "Service"}).json()
+    src = client.post(
+        "/api/v1/sources/url",
+        headers=admin_hdr,
+        json={"canonical_url": "https://example.com/svc", "title": "Svc"},
+    ).json()
+    client.post(
+        "/api/v1/ingest/commit",
+        headers=admin_hdr,
+        json={
+            "primary_source_uuid": src["uuid"],
+            "entries": [
+                {
+                    "title_ref": t1["id"],
+                    "heading_path": ["Ops"],
+                    "content_md": f"**Item {i}**\n\nFact {i} for ops.",
+                    "source_uuid": src["uuid"],
+                }
+                for i in range(1, 4)
+            ],
+        },
+    )
+    prep = client.post(
+        "/api/v1/ask/prepare",
+        headers=reader_hdr,
+        json={"question": "Unanswered question?"},
+    ).json()
+    client.post(
+        "/api/v1/ask/retrieve",
+        headers=reader_hdr,
+        json={"ask_id": prep["ask_id"], "queries": ["nonexistentxyz"]},
+    )
+
+    # Author sees structural issues (using env threshold bloated_heading=2) but NOT ask_knowledge_gap
+    author_lint = client.get("/api/v1/lint", headers=author_hdr)
+    assert author_lint.status_code == 200
+    a_data = author_lint.json()
+    assert a_data["thresholds"]["bloated_heading"] == 2
+    a_codes = {i["code"] for i in a_data["issues"]}
+    assert "bloated_heading" in a_codes
+    assert "missing_title_description" in a_codes
+    assert "ask_knowledge_gap" not in a_codes
+
+    # Admin sees ask_knowledge_gap, and query param ?bloated_heading=10 overrides server config
+    admin_lint = client.get("/api/v1/lint?bloated_heading=10", headers=admin_hdr)
+    assert admin_lint.status_code == 200
+    adm_data = admin_lint.json()
+    assert adm_data["thresholds"]["bloated_heading"] == 10
+    adm_codes = {i["code"] for i in adm_data["issues"]}
+    assert "bloated_heading" not in adm_codes
+    assert "ask_knowledge_gap" in adm_codes
+
+    # Severity filter happens before limit truncation, and folder+title together returns 400
+    info_only = client.get("/api/v1/lint?bloated_title=2&severity=info&limit=1", headers=admin_hdr)
+    assert info_only.status_code == 200
+    info_data = info_only.json()
+    assert info_data["counts_by_severity"]["warning"] >= 1
+    assert info_data["counts_by_severity"]["info"] >= 1
+    assert len(info_data["issues"]) == 1
+    assert info_data["issues"][0]["severity"] == "info"
+
+    conflict_scope = client.get("/api/v1/lint?folder=eng&title=eng/service", headers=admin_hdr)
+    assert conflict_scope.status_code == 422

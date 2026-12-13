@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, get_args
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, StringConstraints, field_validator
@@ -882,3 +882,111 @@ class AskTraceDetail(AskTraceSummary):
     step2_selected_titles: list[AskHydratedTitle] = Field(default_factory=list)
     step2_records: list[AskHydratedRecord] = Field(default_factory=list)
     cited_records: list[AskHydratedRecord] = Field(default_factory=list)
+
+
+LintSeverity = Literal["warning", "info"]
+LintCategory = Literal["structure", "links", "records", "ask"]
+LintCheckCode = Literal[
+    "missing_title_description",
+    "empty_title",
+    "empty_folder",
+    "bloated_heading",
+    "bloated_title",
+    "deep_heading",
+    "orphan_title",
+    "archived_target_link",
+    "unlinked_title_mention",
+    "dangling_superseded",
+    "near_duplicate_records",
+    "orphan_source",
+    "stale_record",
+    "ask_knowledge_gap",
+]
+
+ALL_LINT_CHECKS: tuple[LintCheckCode, ...] = get_args(LintCheckCode)
+
+
+class LintThresholds(BaseModel):
+    bloated_heading: int = 15
+    bloated_title: int = 40
+    stale_days: int = 180
+    duplicate_similarity: float = 0.65
+
+
+class LintIssue(BaseModel):
+    code: LintCheckCode
+    category: LintCategory
+    severity: LintSeverity
+    message: str
+    suggestion: str = ""
+    url: str = ""
+    folder_path: str | None = None
+    title_id: str | None = None
+    title_full_path: str | None = None
+    heading_id: str | None = None
+    heading_path: list[str] = Field(default_factory=list)
+    record_uuid: str | None = None
+    source_uuid: str | None = None
+    ask_id: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class LintReport(BaseModel):
+    scoped_folder: str | None = None
+    scoped_title: str | None = None
+    scanned_titles: int = 0
+    scanned_records: int = 0
+    total_issues: int = 0
+    truncated: bool = False
+    counts_by_severity: dict[str, int] = Field(default_factory=dict)
+    counts_by_code: dict[str, int] = Field(default_factory=dict)
+    thresholds: LintThresholds
+    issues: list[LintIssue] = Field(default_factory=list)
+
+    def to_compact_dict(self) -> dict[str, Any]:
+        """Return a token-efficient lint summary and issue list for CLI/MCP agents."""
+        compact_issues: list[dict[str, Any]] = []
+        for iss in self.issues:
+            item: dict[str, Any] = {
+                "code": iss.code,
+                "category": iss.category,
+                "severity": iss.severity,
+                "message": iss.message,
+            }
+            if iss.suggestion:
+                item["suggestion"] = iss.suggestion
+            if iss.folder_path is not None:
+                item["folder_path"] = iss.folder_path
+            if iss.title_id:
+                item["title_id"] = iss.title_id
+            if iss.title_full_path:
+                item["title_full_path"] = iss.title_full_path
+            if iss.heading_id:
+                item["heading_id"] = iss.heading_id
+            if iss.heading_path:
+                item["heading_path"] = " > ".join(iss.heading_path)
+            if iss.record_uuid:
+                item["record_uuid"] = iss.record_uuid
+            if iss.source_uuid:
+                item["source_uuid"] = iss.source_uuid
+            if iss.ask_id:
+                item["ask_id"] = iss.ask_id
+            if iss.metadata:
+                item["metadata"] = iss.metadata
+            compact_issues.append(item)
+
+        payload: dict[str, Any] = {
+            "scanned_titles": self.scanned_titles,
+            "scanned_records": self.scanned_records,
+            "total_issues": self.total_issues,
+            "truncated": self.truncated,
+            "counts_by_severity": self.counts_by_severity,
+            "counts_by_code": self.counts_by_code,
+            "thresholds": self.thresholds.model_dump(),
+            "issues": compact_issues,
+        }
+        if self.scoped_folder is not None:
+            payload["scoped_folder"] = self.scoped_folder
+        if self.scoped_title is not None:
+            payload["scoped_title"] = self.scoped_title
+        return payload

@@ -536,12 +536,12 @@ def test_cli_skill_install_global_project_link_and_force(tmp_path: Path, monkeyp
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
 
     runner = CliRunner()
-    # Default install: installs both makulore-ingest and makulore-ask globally (antigravity, claude, agents)
+    # Default install: installs makulore-ingest, makulore-ask, and makulore-lint globally (antigravity, claude, agents)
     res1 = runner.invoke(cli_mod.app, ["skill", "install", "--json"])
     assert res1.exit_code == 0, res1.output
     data1 = json.loads(res1.output)
-    assert len(data1) == 6
-    assert {d["skill"] for d in data1} == {"makulore-ingest", "makulore-ask"}
+    assert len(data1) == 9
+    assert {d["skill"] for d in data1} == {"makulore-ingest", "makulore-ask", "makulore-lint"}
     assert [d["agent"] for d in data1 if d["skill"] == "makulore-ingest"] == [
         "antigravity",
         "claude",
@@ -612,6 +612,7 @@ def test_cli_skill_install_global_project_link_and_force(tmp_path: Path, monkeyp
     assert unlink_data[0]["status"] == "updated"
     assert find_skill_path("makulore-ingest").is_file()
     assert find_skill_path("makulore-ask").is_file()
+    assert find_skill_path("makulore-lint").is_file()
 
 
 def test_cli_folders_set_partial_and_serve_env_vars(tmp_path: Path, monkeypatch) -> None:
@@ -2435,3 +2436,96 @@ def test_mcp_author_proposes_new_title_in_existing_folder_and_commits_atomically
     ]
     ask_r = mcp_mod.ask_retrieve(ask_id=ask_p["ask_id"], heading_ids=billing_hids)
     assert ask_r["records"][0]["linked_titles"] == ["eng/payments-api"]
+
+
+def test_cli_and_mcp_lint_kb_and_update_record_fix_flow(tmp_path: Path, monkeypatch) -> None:
+    """Exercise makulore lint CLI, MCP lint_kb, and MCP update_record resolving an unlinked mention."""
+    from contextlib import contextmanager
+
+    from makulore.client import mcp_server as mcp_mod
+    from makulore.models import CommitEntryPayload, CommitRequest, SourceUrlCreate
+
+    app, api_client = _make_test_client(tmp_path)
+    t_auth = api_client.create_title(
+        TitleCreate(folder_path="eng", name="Auth Service", description="Auth tokens")
+    )
+    t_pay = api_client.create_title(
+        TitleCreate(folder_path="eng", name="Payments", description="Billing & payments")
+    )
+    src = api_client.register_url_source(
+        SourceUrlCreate(canonical_url="https://example.com/pay", title="Pay Spec")
+    )
+    com = api_client.commit_ingestion(
+        CommitRequest(
+            primary_source_uuid=src.uuid,
+            entries=[
+                CommitEntryPayload(
+                    title_ref=t_pay.id,
+                    heading_path=["Security"],
+                    content_md="**Token verify**\n\nCalls Auth Service for JWT validation.",
+                    source_uuid=src.uuid,
+                ),
+                CommitEntryPayload(
+                    title_ref=t_auth.id,
+                    heading_path=["Tokens"],
+                    content_md="**Signing key**\n\nRotates every 30 days.",
+                    source_uuid=src.uuid,
+                ),
+            ],
+        )
+    )
+    pay_rec = com.created_records[0]
+
+    # CLI `makulore lint --json`
+    @contextmanager
+    def _fake_client():
+        yield api_client
+
+    monkeypatch.setattr(cli_mod, "_api_client", _fake_client)
+    runner = CliRunner()
+    cli_res = runner.invoke(cli_mod.app, ["lint", "--check", "unlinked_title_mention", "--json"])
+    assert cli_res.exit_code == 0, cli_res.output
+    cli_payload = json.loads(cli_res.output)
+    assert cli_payload["total_issues"] == 1
+    assert cli_payload["issues"][0]["code"] == "unlinked_title_mention"
+    assert cli_payload["issues"][0]["metadata"]["target_title_path"] == "eng/auth-service"
+
+    # MCP lint_kb -> detects unlinked_title_mention; MCP update_record adds the link -> lint_kb clears it
+    monkeypatch.setattr(mcp_mod, "_tool_client", _fake_client)
+    lint1 = mcp_mod.lint_kb(checks=["unlinked_title_mention"])
+    assert lint1["total_issues"] == 1
+    assert lint1["issues"][0]["record_uuid"] == pay_rec.uuid
+
+    updated = mcp_mod.update_record(
+        record_uuid=pay_rec.uuid,
+        linked_title_ids=[t_auth.id],
+    )
+    assert [lt["full_path"] for lt in updated["linked_titles"]] == ["eng/auth-service"]
+
+    lint2 = mcp_mod.lint_kb(checks=["unlinked_title_mention", "orphan_title"])
+    assert lint2["total_issues"] == 0
+    assert (app.state.config.kb_dir / "eng" / "payments.md").read_text(encoding="utf-8").find(
+        "[Auth Service](/kb/eng/auth-service)"
+    ) != -1
+
+    # CLI non-JSON Rich table output safely escapes square brackets and supports --severity
+    api_client.register_url_source(
+        SourceUrlCreate(
+            canonical_url="https://example.com/brackets",
+            title="Brackets [v1] [/red]",
+        )
+    )
+    cli_table_res = runner.invoke(cli_mod.app, ["lint", "--check", "orphan_source"])
+    assert cli_table_res.exit_code == 0, cli_table_res.output
+    assert "[v1]" in cli_table_res.output
+    assert "[/red]" in cli_table_res.output
+
+    cli_info_res = runner.invoke(cli_mod.app, ["lint", "--severity", "info", "--json"])
+    assert cli_info_res.exit_code == 0, cli_info_res.output
+    info_payload = json.loads(cli_info_res.output)
+    assert len(info_payload["issues"]) >= 1
+    assert all(iss["severity"] == "info" for iss in info_payload["issues"])
+    mcp_info = mcp_mod.lint_kb(severity="info")
+    assert len(mcp_info["issues"]) >= 1
+    assert all(iss["severity"] == "info" for iss in mcp_info["issues"])
+    api_client.close()

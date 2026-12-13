@@ -5,8 +5,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{ page_title }}</title>
-  <link rel="stylesheet" href="/static/style.css?v=18">
-  <script src="/static/app.js?v=18" defer></script>
+  <link rel="stylesheet" href="/static/style.css?v=19">
+  <script src="/static/app.js?v=19" defer></script>
   <script>
   (function () {
     try {
@@ -26,6 +26,9 @@
       <a href="/manage/titles">Titles</a>
       <a href="/manage/folders">Folders</a>
       <a href="/manage/sources">Sources</a>
+      {% if user and user.role in ['author', 'admin'] %}
+        <a href="/manage/lint">Lint</a>
+      {% endif %}
       {% if user and user.role == 'admin' %}
         <a href="/manage/users">Users</a>
         <a href="/manage/asks">Ask Logs</a>

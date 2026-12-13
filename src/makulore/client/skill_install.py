@@ -13,12 +13,14 @@ from pydantic import BaseModel
 from makulore.config import find_skill_path
 
 SKILL_NAME = "makulore-ingest"
-BUNDLED_SKILLS = ("makulore-ingest", "makulore-ask")
+BUNDLED_SKILLS = ("makulore-ingest", "makulore-ask", "makulore-lint")
 _SKILL_ALIASES = {
     "ingest": "makulore-ingest",
     "makulore-ingest": "makulore-ingest",
     "ask": "makulore-ask",
     "makulore-ask": "makulore-ask",
+    "lint": "makulore-lint",
+    "makulore-lint": "makulore-lint",
 }
 SUPPORTED_AGENTS = ("all", "antigravity", "claude", "copilot", "codex", "cursor", "agents")
 
@@ -37,7 +39,7 @@ class SkillInstallResult(BaseModel):
 
 
 def resolve_skill_names(skills: Sequence[str] | None = None) -> list[str]:
-    """Normalize skill names/aliases ('all', 'ingest', 'ask', 'makulore-*') into bundled skill folder names."""
+    """Normalize skill names/aliases ('all', 'ingest', 'ask', 'lint', 'makulore-*') into bundled skill folder names."""
     normalized = [s.strip().lower() for s in (skills or ()) if s.strip()]
     if not normalized:
         normalized = ["all"]
