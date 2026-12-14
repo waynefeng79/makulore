@@ -652,3 +652,486 @@ def test_parse_standalone_image_clipboard_and_embedded_figures(tmp_path: Path, m
     assert len(pdf_doc.attachments) == 1
     assert "![Page 1 Figure 1](asset://img-1)" in pdf_doc.parsed_markdown
     assert pdf_doc.attachments[0].metadata["locator"] == "Page 1 / Figure 1"
+
+
+def test_jira_and_confluence_image_extraction(tmp_path: Path, monkeypatch) -> None:
+    """Verify JIRA Cloud ADF / Wiki Markup and Confluence Storage Format image extraction & auth safety."""
+    import io
+    from contextlib import contextmanager
+
+    from PIL import Image
+
+    def _png_bytes(w: int, h: int, color: tuple[int, int, int]) -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", (w, h), color=color).save(buf, format="PNG")
+        return buf.getvalue()
+
+    img_arch = _png_bytes(240, 180, (10, 90, 180))
+    img_extra = _png_bytes(220, 160, (200, 100, 30))
+    img_tiny = _png_bytes(64, 64, (120, 120, 120))
+    img_chart = _png_bytes(260, 170, (40, 160, 90))
+    img_ext = _png_bytes(200, 150, (150, 50, 190))
+    img_drawio = _png_bytes(280, 200, (30, 60, 120))
+
+    seen_reqs: list[tuple[str, str | None]] = []
+
+    @contextmanager
+    def fake_stream(method: str, url: str, **kwargs):
+        auth = (kwargs.get("headers") or {}).get("Authorization")
+        seen_reqs.append((url, auth))
+        req = httpx.Request(method, url)
+        if "/rest/api/3/issue/PLAT-101" in url:
+            yield httpx.Response(
+                200,
+                request=req,
+                json={
+                    "fields": {
+                        "summary": "Cloud Media Issue",
+                        "status": {"name": "Open"},
+                        "issuetype": {"name": "Story"},
+                        "attachment": [
+                            {
+                                "id": "1001",
+                                "filename": "arch.png",
+                                "mimeType": "image/png",
+                                "content": "https://jira.example.com/secure/attachment/1001/arch.png",
+                            },
+                            {
+                                "id": "1002",
+                                "filename": "extra_diagram.png",
+                                "mimeType": "image/png",
+                                "content": "https://jira.example.com/secure/attachment/1002/extra_diagram.png",
+                            },
+                            {
+                                "id": "1003",
+                                "filename": "tiny.png",
+                                "mimeType": "image/png",
+                                "content": "https://jira.example.com/secure/attachment/1003/tiny.png",
+                            },
+                            {
+                                "id": "1004",
+                                "filename": "build.log",
+                                "mimeType": "text/plain",
+                                "content": "https://jira.example.com/secure/attachment/1004/build.log",
+                            },
+                        ],
+                        "description": {
+                            "type": "doc",
+                            "content": [
+                                {
+                                    "type": "mediaSingle",
+                                    "content": [
+                                        {
+                                            "type": "media",
+                                            "attrs": {
+                                                "type": "file",
+                                                "id": "opaque-media-uuid-1",
+                                                "__fileName": "arch.png",
+                                            },
+                                        },
+                                        {
+                                            "type": "caption",
+                                            "content": [{"type": "text", "text": "Cluster topology"}],
+                                        },
+                                    ],
+                                },
+                                {
+                                    "type": "mediaSingle",
+                                    "content": [
+                                        {
+                                            "type": "media",
+                                            "attrs": {
+                                                "type": "file",
+                                                "id": "opaque-unmatched-uuid-2",
+                                            },
+                                        }
+                                    ],
+                                },
+                            ],
+                        },
+                        "comment": {
+                            "comments": [
+                                {
+                                    "author": {"displayName": "Alice"},
+                                    "body": {
+                                        "type": "doc",
+                                        "content": [
+                                            {
+                                                "type": "mediaSingle",
+                                                "content": [
+                                                    {
+                                                        "type": "media",
+                                                        "attrs": {
+                                                            "type": "file",
+                                                            "id": "opaque-media-uuid-dup",
+                                                            "__fileName": "arch.png",
+                                                        },
+                                                    }
+                                                ],
+                                            }
+                                        ],
+                                    },
+                                }
+                            ]
+                        },
+                    }
+                },
+            )
+            return
+        if "/rest/api/3/issue/DC-202" in url:
+            yield httpx.Response(404, request=req)
+            return
+        if "/rest/api/2/issue/DC-202" in url:
+            yield httpx.Response(
+                200,
+                request=req,
+                json={
+                    "fields": {
+                        "summary": "Wiki Markup Issue",
+                        "status": {"name": "Open"},
+                        "issuetype": {"name": "Task"},
+                        "attachment": [
+                            {
+                                "id": "2001",
+                                "filename": "diagram.png",
+                                "mimeType": "image/png",
+                                "content": "https://jira.example.com/secure/attachment/2001/diagram.png",
+                            }
+                        ],
+                        "description": (
+                            'Warning! Check this! Done.\n\n'
+                            '!diagram.png|thumbnail,alt="Net Flow"!\n\n'
+                            '{code}!\ndiagram.png!\n{code}\n'
+                            '{code}!diagram.png!{code}'
+                        ),
+                        "comment": {"comments": []},
+                    }
+                },
+            )
+            return
+        if url == "https://jira.example.com/secure/attachment/1001/arch.png":
+            yield httpx.Response(
+                302,
+                request=req,
+                headers={"location": "https://cdn.example.net/jira/arch.png"},
+            )
+            return
+        if url == "https://cdn.example.net/jira/arch.png":
+            yield httpx.Response(200, request=req, headers={"content-type": "image/png"}, content=img_arch)
+            return
+        if url == "https://jira.example.com/secure/attachment/1002/extra_diagram.png":
+            yield httpx.Response(200, request=req, headers={"content-type": "image/png"}, content=img_extra)
+            return
+        if url == "https://jira.example.com/secure/attachment/1003/tiny.png":
+            yield httpx.Response(200, request=req, headers={"content-type": "image/png"}, content=img_tiny)
+            return
+        if url == "https://jira.example.com/secure/attachment/2001/diagram.png":
+            yield httpx.Response(200, request=req, headers={"content-type": "image/png"}, content=img_chart)
+            return
+        if "/wiki/rest/api/content/9988/child/attachment" in url:
+            yield httpx.Response(
+                200,
+                request=req,
+                json={
+                    "_links": {"base": "https://wiki.example.com/wiki"},
+                    "results": [
+                        {
+                            "title": "arch.png",
+                            "metadata": {"mediaType": "image/png"},
+                            "_links": {"download": "/download/attachments/9988/arch.png?version=1"},
+                        },
+                        {
+                            "title": "chart.png",
+                            "metadata": {"mediaType": "image/png"},
+                            "_links": {"download": "/download/attachments/9988/chart.png?version=1"},
+                        },
+                        {
+                            "title": "drawio_flow.png",
+                            "metadata": {"mediaType": "image/png"},
+                            "_links": {"download": "/download/attachments/9988/drawio_flow.png"},
+                        },
+                    ],
+                },
+            )
+            return
+        if "/wiki/rest/api/content/9988" in url:
+            yield httpx.Response(
+                200,
+                request=req,
+                json={
+                    "title": "Platform Design",
+                    "space": {"key": "ENG"},
+                    "version": {"number": 7},
+                    "_links": {"base": "https://wiki.example.com/wiki"},
+                    "body": {
+                        "storage": {
+                            "value": (
+                                '<p>Intro</p>'
+                                '<ac:image><ri:attachment ri:filename="arch.png"/>'
+                                '<ac:caption><p>Service Mesh</p></ac:caption></ac:image>'
+                                '<p><img src="/wiki/download/attachments/9988/chart.png?version=1" alt="Chart [v2]"/></p>'
+                                '<ac:image><ri:url ri:value="https://cdn.example.net/ext.png"/></ac:image>'
+                                '<ac:image><ri:attachment ri:filename="missing.png"/></ac:image>'
+                                '<p><img src="/wiki/download/attachments/9988/login_redirect.png" alt="SSO"/></p>'
+                                '<p><img class="emoticon" src="/wiki/images/icons/emoticons/check.png" alt="ok"/></p>'
+                            )
+                        }
+                    },
+                },
+            )
+            return
+        if "/wiki/download/attachments/9988/arch.png" in url:
+            yield httpx.Response(200, request=req, headers={"content-type": "image/png"}, content=img_arch)
+            return
+        if "/wiki/download/attachments/9988/chart.png" in url:
+            yield httpx.Response(200, request=req, headers={"content-type": "image/png"}, content=img_chart)
+            return
+        if "/wiki/download/attachments/9988/drawio_flow.png" in url:
+            yield httpx.Response(200, request=req, headers={"content-type": "image/png"}, content=img_drawio)
+            return
+        if url == "https://cdn.example.net/ext.png":
+            yield httpx.Response(200, request=req, headers={"content-type": "image/png"}, content=img_ext)
+            return
+        if "/wiki/download/attachments/9988/login_redirect.png" in url:
+            yield httpx.Response(200, request=req, headers={"content-type": "text/html"}, content=b"<html>SSO Login</html>")
+            return
+        yield httpx.Response(404, request=req)
+
+    monkeypatch.setattr(httpx, "stream", fake_stream)
+    for var in ("JIRA_EMAIL", "JIRA_API_TOKEN", "CONFLUENCE_EMAIL", "CONFLUENCE_API_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("MAKULORE_CONFIG_PATH", str(tmp_path / "none.toml"))
+    monkeypatch.setenv("JIRA_URL", "https://jira.example.com")
+    monkeypatch.setenv("JIRA_PERSONAL_TOKEN", "jpat-secret")
+    monkeypatch.setenv("CONFLUENCE_URL", "https://wiki.example.com")
+    monkeypatch.setenv("CONFLUENCE_PERSONAL_TOKEN", "cpat-secret")
+    cfg = ClientConfig.load()
+
+    # 1. JIRA Cloud ADF v3
+    jira_cloud = fetch_web_url(
+        "https://jira.example.com/browse/PLAT-101",
+        cfg,
+        staging_dir=tmp_path / "jira_cloud",
+    )
+    assert len(jira_cloud.attachments) == 2
+    assert jira_cloud.metadata["extracted_image_count"] == 2
+    assert "![Cluster topology](asset://img-1)" in jira_cloud.parsed_markdown
+    # Comment reuses img-1 without extra attachment or duplicate download
+    assert "![arch.png](asset://img-1)" in jira_cloud.parsed_markdown
+    # Unreferenced valid attachment appended under Attached Images; tiny.png and build.log skipped
+    assert "## Attached Images" in jira_cloud.parsed_markdown
+    assert "![extra_diagram.png](asset://img-2)" in jira_cloud.parsed_markdown
+    arch_reqs = [
+        a for u, a in seen_reqs if u == "https://jira.example.com/secure/attachment/1001/arch.png"
+    ]
+    cdn_reqs = [a for u, a in seen_reqs if u == "https://cdn.example.net/jira/arch.png"]
+    assert len(arch_reqs) == 1 and arch_reqs[0] == "Bearer jpat-secret"
+    assert len(cdn_reqs) == 1 and cdn_reqs[0] is None
+
+    # 2. JIRA Server/DC Wiki Markup v2
+    jira_dc = fetch_web_url(
+        "https://jira.example.com/browse/DC-202",
+        cfg,
+        staging_dir=tmp_path / "jira_dc",
+    )
+    assert len(jira_dc.attachments) == 1
+    assert "![Net Flow](asset://img-1)" in jira_dc.parsed_markdown
+    assert "Warning! Check this! Done." in jira_dc.parsed_markdown
+    assert "{code}!diagram.png!{code}" in jira_dc.parsed_markdown
+
+    # 3. Confluence Storage Format
+    seen_reqs.clear()
+    conf_doc = fetch_web_url(
+        "https://wiki.example.com/wiki/spaces/ENG/pages/9988/Design",
+        cfg,
+        staging_dir=tmp_path / "conf_stage",
+    )
+    assert len(conf_doc.attachments) == 4
+    assert conf_doc.metadata["extracted_image_count"] == 4
+    assert "![Service Mesh](asset://img-1)" in conf_doc.parsed_markdown
+    assert r"![Chart \[v2\]](asset://img-2)" in conf_doc.parsed_markdown
+    assert "![ext.png](asset://img-3)" in conf_doc.parsed_markdown
+    assert "## Attached Images" in conf_doc.parsed_markdown
+    assert "![drawio_flow.png](asset://img-4)" in conf_doc.parsed_markdown
+    # No /wiki/wiki path doubling and no Confluence PAT leaked to cross-origin CDN
+    assert not any("/wiki/wiki/" in u for u, _ in seen_reqs)
+    ext_reqs = [a for u, a in seen_reqs if u == "https://cdn.example.net/ext.png"]
+    assert ext_reqs == [None]
+    # Emoticons, 404, and HTML-login responses skipped gracefully
+    assert "emoticon" not in conf_doc.parsed_markdown.lower()
+    assert "missing.png" not in conf_doc.parsed_markdown
+
+    # 4. extract_attachments=False skips Confluence attachment/image requests
+    seen_reqs.clear()
+    conf_no_img = fetch_web_url(
+        "https://wiki.example.com/wiki/spaces/ENG/pages/9988/Design",
+        cfg,
+        staging_dir=tmp_path / "conf_no_img",
+        extract_attachments=False,
+    )
+    assert conf_no_img.attachments == []
+    assert not any("child/attachment" in u for u, _ in seen_reqs)
+
+
+def test_email_inline_attached_images_and_attached_doc_figures(tmp_path: Path, monkeypatch) -> None:
+    """Verify .eml/.msg inline CID images, noise filtering, dedup, and 1-level attached PDF/DOCX/PPTX figures."""
+    import io
+    import sys
+
+    from PIL import Image
+    from pptx.util import Inches
+
+    def _png_bytes(w: int, h: int, color: tuple[int, int, int]) -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", (w, h), color=color).save(buf, format="PNG")
+        return buf.getvalue()
+
+    def _png_file(name: str, w: int, h: int, color: tuple[int, int, int]) -> Path:
+        p = tmp_path / name
+        p.write_bytes(_png_bytes(w, h, color))
+        return p
+
+    # Build a small PDF and DOCX containing unique embedded figures
+    pdf_img = _png_file("pdf_fig.png", 200, 160, (15, 110, 195))
+    pdf_p = tmp_path / "spec.pdf"
+    pdf = FPDF()
+    pdf.add_page()
+    pdf.set_font("Helvetica", size=12)
+    pdf.cell(text="Spec Architecture")
+    pdf.image(str(pdf_img), x=15, y=30, w=50)
+    pdf.output(str(pdf_p))
+
+    docx_img = _png_file("docx_fig.png", 210, 170, (190, 85, 25))
+    docx_p = tmp_path / "design.docx"
+    d = Document()
+    d.add_heading("Design Notes", level=1)
+    d.add_paragraph("Core design details.")
+    d.add_paragraph().add_run().add_picture(str(docx_img))
+    d.save(str(docx_p))
+
+    inline_png = _png_bytes(240, 180, (30, 150, 90))
+    tiny_sig_png = _png_bytes(64, 64, (140, 140, 140))
+    standalone_png = _png_bytes(220, 160, (130, 40, 200))
+
+    # 1. .eml with nameless inline CID image, tiny signature CID (filtered), standalone + dup image, and PDF/DOCX
+    msg = EmailMessage()
+    msg["Subject"] = "Quarterly Architecture"
+    msg["From"] = "alice@example.com"
+    msg["To"] = "team@example.com"
+    msg["Message-ID"] = "<arch-900@example.com>"
+    msg.set_content("Plain fallback body only.")
+    msg.add_alternative(
+        '<html><body><p>See topology:</p>'
+        '<p><img src="cid:inline_arch@example.com" alt="Topology"/></p>'
+        '<p><img src="cid:tiny_sig@example.com" alt="SigLogo"/></p>'
+        '</body></html>',
+        subtype="html",
+    )
+    html_part = msg.get_payload()[1]
+    html_part.add_related(
+        inline_png,
+        maintype="image",
+        subtype="png",
+        cid="<inline_arch@example.com>",
+    )
+    html_part.add_related(
+        tiny_sig_png,
+        maintype="image",
+        subtype="png",
+        cid="<tiny_sig@example.com>",
+    )
+    msg.add_attachment(standalone_png, maintype="image", subtype="png", filename="photo.png")
+    msg.add_attachment(standalone_png, maintype="image", subtype="png", filename="photo_copy.png")
+    msg.add_attachment(pdf_p.read_bytes(), maintype="application", subtype="pdf", filename="spec.pdf")
+    msg.add_attachment(
+        docx_p.read_bytes(),
+        maintype="application",
+        subtype="vnd.openxmlformats-officedocument.wordprocessingml.document",
+        filename="design.docx",
+    )
+
+    eml_p = tmp_path / "arch.eml"
+    eml_p.write_bytes(msg.as_bytes())
+    eml_doc = parse_local_file(eml_p, staging_dir=tmp_path / "eml_stage", extract_attachments=True)
+
+    assert eml_doc.metadata["extracted_image_count"] == 4
+    assert "![Topology](asset://img-1)" in eml_doc.parsed_markdown
+    assert "## Attached Images" in eml_doc.parsed_markdown
+    assert "![photo.png](asset://img-2)" in eml_doc.parsed_markdown
+    assert "photo_copy.png" not in eml_doc.parsed_markdown
+    assert "cid:" not in eml_doc.parsed_markdown.lower()
+    assert "SigLogo" not in eml_doc.parsed_markdown
+
+    att_by_ref = {a.ref_id: a for a in eml_doc.attachments}
+    assert set(att_by_ref) == {"att-1", "att-2", "img-1", "img-2", "att-1-img-1", "att-2-img-1"}
+    assert "![Page 1 Figure 1](asset://att-1-img-1)" in att_by_ref["att-1"].parsed_markdown
+    assert "![Figure 1](asset://att-2-img-1)" in att_by_ref["att-2"].parsed_markdown
+    assert att_by_ref["att-1-img-1"].metadata["parent_attachment_ref"] == "att-1"
+    assert att_by_ref["att-1-img-1"].metadata["locator"] == "Attachment: spec.pdf / Page 1 / Figure 1"
+    assert att_by_ref["att-2-img-1"].metadata["locator"] == "Attachment: design.docx / Figure 1"
+    # Header Attachments summary lists top-level attachments and omits nested figure IDs
+    header_att_line = next(
+        ln for ln in eml_doc.parsed_markdown.splitlines() if ln.startswith("- **Attachments:**")
+    )
+    assert "(att-1)" in header_att_line and "(att-2)" in header_att_line
+    assert "att-1-img-1" not in header_att_line
+    # Ensure no attachment or body leaks misleading asset://primary placeholders
+    assert "asset://primary" not in eml_doc.parsed_markdown
+    assert all("asset://primary" not in a.parsed_markdown for a in eml_doc.attachments)
+
+    # 2. Mocked .msg with inline CID screenshot, tiny icon, and PPTX with figure
+    pptx_fig = _png_file("pptx_fig.png", 230, 170, (60, 90, 210))
+    pptx_p = tmp_path / "deck.pptx"
+    prs = Presentation()
+    s1 = prs.slides.add_slide(prs.slide_layouts[5])
+    s1.shapes.title.text = "Slides"
+    s1.shapes.add_picture(str(pptx_fig), Inches(1), Inches(1.5), width=Inches(2))
+    prs.save(str(pptx_p))
+
+    class _MockMsgAtt:
+        def __init__(self, name: str, data: bytes, *, cid: str = "", mimetype: str = "") -> None:
+            self.longFilename = name
+            self.shortFilename = name
+            self.data = data
+            self.cid = cid
+            self.mimetype = mimetype
+
+    class _MockMsg:
+        subject = "Outlook Review"
+        sender = "bob@example.com"
+        to = "eng@example.com"
+        cc = ""
+        date = "2026-12-10"
+        messageId = "<msg-inline-1@example.com>"
+        body = "Plain body"
+        htmlBody = (
+            b'<html><body><p>Outlook capture:</p>'
+            b'<img src="cid:shot1@outlook" alt="Shot [1]">'
+            b'<img src="cid:badge@outlook" alt="Badge">'
+            b'</body></html>'
+        )
+        attachments = [
+            _MockMsgAtt("shot", inline_png, cid="<shot1@outlook>", mimetype="image/png"),
+            _MockMsgAtt("badge.png", tiny_sig_png, cid="badge@outlook", mimetype="image/png"),
+            _MockMsgAtt("deck.pptx", pptx_p.read_bytes()),
+        ]
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setitem(sys.modules, "extract_msg", types.SimpleNamespace(openMsg=lambda _p: _MockMsg()))
+    msg_p = tmp_path / "review.msg"
+    msg_p.write_bytes(b"fake-msg")
+    msg_doc = parse_local_file(msg_p, staging_dir=tmp_path / "msg_stage", extract_attachments=True)
+    assert msg_doc.metadata["extracted_image_count"] == 2
+    assert r"![Shot \[1\]](asset://img-1)" in msg_doc.parsed_markdown
+    assert "Badge" not in msg_doc.parsed_markdown
+    msg_att_map = {a.ref_id: a for a in msg_doc.attachments}
+    assert "![Slide 1 Image 1](asset://att-1-img-1)" in msg_att_map["att-1"].parsed_markdown
+
+    # 3. extract_attachments=False skips all attachments and images
+    no_att_doc = parse_local_file(eml_p, staging_dir=tmp_path / "eml_no_att", extract_attachments=False)
+    assert no_att_doc.attachments == []
+    assert "extracted_image_count" not in no_att_doc.metadata
+    assert "Plain fallback body only." in no_att_doc.parsed_markdown
+    assert "asset://" not in no_att_doc.parsed_markdown

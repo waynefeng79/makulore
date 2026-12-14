@@ -3195,3 +3195,280 @@ def test_image_and_pptx_media_ingest_mcp_and_okf_bundle(tmp_path: Path, monkeypa
         assert f"../assets/{png_res.primary_source_uuid}.png" in media_md
         assert rf"![Arch \[v2\]](../assets/{child_uuid}.png)" in media_md
     api_client.close()
+
+
+def test_confluence_image_ingest_mcp_and_commit(tmp_path: Path, monkeypatch) -> None:
+    """End-to-end: Confluence page image -> prepare_ingestion -> MCP get_ingestion_media -> commit child image."""
+    import io
+    from contextlib import contextmanager
+
+    import httpx as real_httpx
+    from PIL import Image
+
+    from makulore.client import mcp_server as mcp_mod
+    from makulore.client.ingest import build_plan_from_template, commit_plan, prepare_ingestion
+    from makulore.config import ClientConfig
+    from makulore.models import IngestionPlanEntry
+
+    cfg = ServerConfig(
+        data_dir=tmp_path / "data",
+        auth_mode="token",
+        admin_user="admin",
+        admin_password="pw",
+        admin_token="mk_conf_admin",
+    )
+    app = create_app(cfg)
+    tc = TestClient(app)
+    hdr = {"Authorization": "Bearer mk_conf_admin"}
+    tc.put("/api/v1/folders", headers=hdr, json={"path": "eng", "description": "Engineering"})
+    tc.post("/api/v1/titles", headers=hdr, json={"folder_path": "eng", "name": "Confluence"})
+    tc.close()
+
+    buf = io.BytesIO()
+    Image.new("RGB", (240, 180), color=(30, 120, 200)).save(buf, format="PNG")
+    arch_png = buf.getvalue()
+
+    @contextmanager
+    def fake_stream(method: str, url: str, **kwargs):
+        req = real_httpx.Request(method, url)
+        if "/wiki/rest/api/content/42/child/attachment" in url:
+            yield real_httpx.Response(
+                200,
+                request=req,
+                json={
+                    "_links": {"base": "https://wiki.example.com/wiki"},
+                    "results": [
+                        {
+                            "title": "arch.png",
+                            "metadata": {"mediaType": "image/png"},
+                            "_links": {"download": "/download/attachments/42/arch.png"},
+                        }
+                    ],
+                },
+            )
+            return
+        if "/wiki/rest/api/content/42" in url:
+            yield real_httpx.Response(
+                200,
+                request=req,
+                json={
+                    "title": "Architecture",
+                    "space": {"key": "ENG"},
+                    "version": {"number": 2},
+                    "_links": {"base": "https://wiki.example.com/wiki"},
+                    "body": {
+                        "storage": {
+                            "value": (
+                                '<ac:image><ri:attachment ri:filename="arch.png"/>'
+                                '<ac:caption><p>Arch Diagram</p></ac:caption></ac:image>'
+                            )
+                        }
+                    },
+                },
+            )
+            return
+        if "/wiki/download/attachments/42/arch.png" in url:
+            yield real_httpx.Response(200, request=req, headers={"content-type": "image/png"}, content=arch_png)
+            return
+        yield real_httpx.Response(404, request=req)
+
+    monkeypatch.setattr("makulore.parsers.web.httpx.stream", fake_stream)
+    monkeypatch.setenv("MAKULORE_CONFIG_PATH", str(tmp_path / "no_cfg.toml"))
+    client_cfg = ClientConfig(
+        server_url="http://testserver",
+        token="mk_conf_admin",
+        user_name="admin",
+        decision_provider="none",
+        confluence_url="https://wiki.example.com",
+        confluence_personal_token="cpat",
+        temp_dir=str(tmp_path / "prep_conf"),
+    )
+    api_client = MakuloreClient(
+        "http://testserver",
+        token="mk_conf_admin",
+        transport=_TestClientTransport(app),
+    )
+
+    page_url = "https://wiki.example.com/wiki/spaces/ENG/pages/42/Architecture"
+    prep = prepare_ingestion(
+        api_client,
+        page_url,
+        client_config=client_cfg,
+        use_decision_model=False,
+    )
+    assert prep.source.metadata["extracted_image_count"] == 1
+    assert "![Arch Diagram](asset://img-1)" in prep.chunks[0].content_md
+
+    media_items = mcp_mod.get_ingestion_media(prep.staging_dir or "", ref_ids=["img-1"])
+    assert len(media_items) == 2
+    assert "ref_id=img-1" in media_items[0].text
+    assert media_items[1].type == "image" and media_items[1].mime_type == "image/png"
+
+    plan = build_plan_from_template(
+        Path(prep.plan_template_path or ""),
+        [
+            IngestionPlanEntry(
+                title_ref="eng/confluence",
+                heading_path=["Diagrams"],
+                content_md="**Architecture**\n\nCore layout.\n\n![Arch Diagram](asset://img-1)",
+            )
+        ],
+    )
+    res = commit_plan(
+        api_client,
+        plan=plan,
+        yes=True,
+        quiet=True,
+        cleanup_dir=Path(prep.staging_dir or ""),
+        client_config=client_cfg,
+    )
+    assert res is not None
+    primary_detail = api_client.get_source(res.primary_source_uuid)
+    assert primary_detail.canonical_url == page_url
+    assert len(primary_detail.children) == 1
+    child_uuid = primary_detail.children[0].uuid
+    assert f"![Arch Diagram](/sources/{child_uuid}/raw)" in res.created_records[0].content_md
+    api_client.close()
+
+
+def test_email_with_inline_image_and_pdf_figure_ingest_mcp_and_commit(tmp_path: Path) -> None:
+    """End-to-end: .eml inline CID image + attached PDF figure -> get_ingestion_media -> commit child sources."""
+    import io
+    from email.message import EmailMessage
+
+    from fpdf import FPDF
+    from PIL import Image
+
+    from makulore.client import mcp_server as mcp_mod
+    from makulore.client.ingest import build_plan_from_template, commit_plan, prepare_ingestion
+    from makulore.config import ClientConfig
+    from makulore.models import IngestionPlanEntry
+
+    cfg = ServerConfig(
+        data_dir=tmp_path / "data",
+        auth_mode="token",
+        admin_user="admin",
+        admin_password="pw",
+        admin_token="mk_eml_admin",
+    )
+    app = create_app(cfg)
+    tc = TestClient(app)
+    hdr = {"Authorization": "Bearer mk_eml_admin"}
+    tc.put("/api/v1/folders", headers=hdr, json={"path": "comms", "description": "Emails"})
+    tc.post("/api/v1/titles", headers=hdr, json={"folder_path": "comms", "name": "Emails"})
+    tc.close()
+
+    def _png_bytes(w: int, h: int, color: tuple[int, int, int]) -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", (w, h), color=color).save(buf, format="PNG")
+        return buf.getvalue()
+
+    inline_png = _png_bytes(240, 180, (25, 130, 200))
+    pdf_fig_path = tmp_path / "pdf_fig.png"
+    pdf_fig_path.write_bytes(_png_bytes(220, 170, (210, 90, 40)))
+    pdf_path = tmp_path / "spec.pdf"
+    pdf = FPDF()
+    pdf.add_page()
+    pdf.set_font("Helvetica", size=12)
+    pdf.cell(text="Spec PDF Diagram")
+    pdf.image(str(pdf_fig_path), x=15, y=30, w=50)
+    pdf.output(str(pdf_path))
+
+    msg = EmailMessage()
+    msg["Subject"] = "Architecture Mail"
+    msg["From"] = "lead@example.com"
+    msg["To"] = "team@example.com"
+    msg["Message-ID"] = "<eml-e2e-1@example.com>"
+    msg.set_content("Fallback plain text.")
+    msg.add_alternative(
+        '<html><body><p>Mail body.</p><img src="cid:shot1@example.com" alt="Mail Shot"></body></html>',
+        subtype="html",
+    )
+    msg.get_payload()[1].add_related(
+        inline_png,
+        maintype="image",
+        subtype="png",
+        cid="<shot1@example.com>",
+        filename="mail_shot.png",
+    )
+    msg.add_attachment(
+        pdf_path.read_bytes(),
+        maintype="application",
+        subtype="pdf",
+        filename="spec.pdf",
+    )
+    eml_path = tmp_path / "arch.eml"
+    eml_path.write_bytes(msg.as_bytes())
+
+    client_cfg = ClientConfig(
+        server_url="http://testserver",
+        token="mk_eml_admin",
+        user_name="admin",
+        decision_provider="none",
+        temp_dir=str(tmp_path / "prep_eml"),
+    )
+    api_client = MakuloreClient(
+        "http://testserver",
+        token="mk_eml_admin",
+        transport=_TestClientTransport(app),
+    )
+
+    prep = prepare_ingestion(
+        api_client,
+        str(eml_path),
+        client_config=client_cfg,
+        use_decision_model=False,
+    )
+    primary_chunks = [c for c in prep.chunks if c.source_ref == "primary"]
+    att_chunks = [c for c in prep.chunks if c.source_ref == "att-1"]
+    assert any("![Mail Shot](asset://img-1)" in c.content_md for c in primary_chunks)
+    assert any("![Page 1 Figure 1](asset://att-1-img-1)" in c.content_md for c in att_chunks)
+
+    media_items = mcp_mod.get_ingestion_media(
+        prep.staging_dir or "", ref_ids=["img-1", "att-1-img-1"]
+    )
+    assert len(media_items) == 4
+    assert "ref_id=img-1" in media_items[0].text
+    assert media_items[1].type == "image" and media_items[1].mime_type == "image/png"
+    assert "ref_id=att-1-img-1" in media_items[2].text
+    assert media_items[3].type == "image" and media_items[3].mime_type == "image/png"
+
+    plan = build_plan_from_template(
+        Path(prep.plan_template_path or ""),
+        [
+            IngestionPlanEntry(
+                title_ref="comms/emails",
+                heading_path=["Inline"],
+                content_md="**Inline Shot**\n\nEmail screenshot.\n\n![Inline](asset://img-1)",
+                source_ref="primary",
+            ),
+            IngestionPlanEntry(
+                title_ref="comms/emails",
+                heading_path=["Attachments"],
+                content_md="**PDF Diagram**\n\nSpec diagram.\n\n![Diagram](asset://att-1-img-1)",
+                source_ref="att-1",
+                locator="Attachment: spec.pdf / Page 1 / Figure 1",
+            ),
+        ],
+    )
+    res = commit_plan(
+        api_client,
+        plan=plan,
+        yes=True,
+        quiet=True,
+        cleanup_dir=Path(prep.staging_dir or ""),
+        client_config=client_cfg,
+    )
+    assert res is not None
+    primary_detail = api_client.get_source(res.primary_source_uuid)
+    assert len(primary_detail.children) == 3
+    inline_rec_md = res.created_records[0].content_md
+    pdf_fig_rec_md = res.created_records[1].content_md
+    assert "asset://" not in inline_rec_md and "/sources/" in inline_rec_md and "/raw)" in inline_rec_md
+    assert "asset://" not in pdf_fig_rec_md and "/sources/" in pdf_fig_rec_md and "/raw)" in pdf_fig_rec_md
+
+    # Email inline image, attached PDF, and PDF child figure must not be flagged as orphan_source
+    uploaded_ids = {res.primary_source_uuid, *(c.uuid for c in primary_detail.children)}
+    orphan_rep = api_client.lint_kb(checks=["orphan_source"])
+    assert all(iss.source_uuid not in uploaded_ids for iss in orphan_rep.issues)
+    api_client.close()

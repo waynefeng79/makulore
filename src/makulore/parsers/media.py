@@ -14,6 +14,7 @@ from makulore.parsers._utils import sanitize_filename
 from makulore.utils import escape_md_link_label
 
 SUPPORTED_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+CANDIDATE_IMAGE_EXTENSIONS = SUPPORTED_IMAGE_EXTENSIONS | {".bmp", ".tif", ".tiff"}
 
 IMAGE_MIME_BY_EXT: dict[str, str] = {
     ".png": "image/png",
@@ -48,6 +49,14 @@ MAX_SINGLE_EMBEDDED_IMAGE_BYTES = 20 * 1024 * 1024
 
 if Image.MAX_IMAGE_PIXELS is None or Image.MAX_IMAGE_PIXELS > MAX_IMAGE_PIXELS:
     Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+
+
+def is_candidate_image(filename: str, mime_type: str = "") -> bool:
+    """Return True when MIME type or filename indicates a supported raster image candidate."""
+    ctype = (mime_type or "").split(";", 1)[0].strip().lower()
+    if ctype.startswith("image/"):
+        return ctype != "image/svg+xml"
+    return Path(filename).suffix.lower() in CANDIDATE_IMAGE_EXTENSIONS
 
 
 def _check_pixel_budget(width: int, height: int, filename: str) -> None:

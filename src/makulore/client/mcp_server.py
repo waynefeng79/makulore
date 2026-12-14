@@ -145,7 +145,7 @@ def prepare_ingestion_tool(
     max_chunk_chars: int = DEFAULT_MAX_CHUNK_CHARS,
     use_decision_model: bool | None = None,
 ) -> dict[str, Any]:
-    """Parse and structure-chunk a local file (documents, `.png`/`.jpg`/`.webp`/`.gif` images, plus embedded PDF/PPTX/DOCX figures), Outlook email ('outlook'), clipboard ('clipboard' text or screenshot), raw text ('-' + prefetched_content), or URL; check duplicates and return the full Heading catalog (or pre-triaged extraction_context when a decision model is enabled)."""
+    """Parse and structure-chunk a local file (documents, `.png`/`.jpg`/`.webp`/`.gif` images, `.eml`/`.msg` emails with inline/attached images and attached-doc figures, plus embedded PDF/PPTX/DOCX figures), Outlook email ('outlook'), clipboard ('clipboard' text or screenshot), raw text ('-' + prefetched_content), or URL (including JIRA/Confluence images); check duplicates and return the full Heading catalog (or pre-triaged extraction_context when a decision model is enabled)."""
     if target == "-" and prefetched_content is None:
         raise ValueError("prefetched_content is required when target is '-' in MCP mode")
     explicit_out = Path(out_dir).expanduser() if (out_dir and out_dir.strip()) else None

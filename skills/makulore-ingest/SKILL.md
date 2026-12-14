@@ -23,8 +23,8 @@ Inspect the returned compact JSON:
 - `chunked` and `chunks`: structure-aware chunks (split along Page / Slide / Sheet / Heading boundaries when a source is large):
   - When `chunked` is `false` (small source), `chunks` contains `content_md` inline — no extra fetch needed.
   - When `chunked` is `true` (large source), `chunks` contains chunk metadata (`chunk_id`, `source_ref`, `locator`, `char_count`, `preview`). Call `get_ingestion_chunks(staging_dir="<staging_dir>", chunk_ids=[...])` *(or CLI: `makulore ingest chunks "<staging_dir>" --chunk-id "<id>" --json`)* on demand to read chunk content.
-- **Images & Embedded Document Figures (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `clipboard` screenshots, and PDF/PPTX/DOCX figures):**
-  - Standalone images set `source.metadata.media_type = "image"`, and documents with extracted figures inject `![...](asset://img-N)` placeholders inside chunks alongside matching entries in `source.attachments`.
+- **Images & Embedded Document Figures (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `clipboard` screenshots, PDF/PPTX/DOCX figures, email inline/attached images & attached-doc figures, and JIRA/Confluence images):**
+  - Standalone images set `source.metadata.media_type = "image"`, and documents, emails (including inline `cid:` images and PDF/PPTX/DOCX attachments), and JIRA/Confluence pages with extracted figures inject `![...](asset://img-N)` or `![...](asset://att-N-img-M)` placeholders inside chunks alongside matching entries in `source.attachments`.
   - Call `get_ingestion_media(staging_dir="<staging_dir>", ref_ids=["primary"])` *(or `ref_ids=["img-1", ...]`, omit `ref_ids` to inspect the first 5 staged images)* or inspect the file at `metadata.inspect_path` directly before drafting records. Only images referenced via `asset://...` or `source_ref` are uploaded on commit.
 - `duplicate`: if non-null, warn the user that this file (`sha256`), email (`Message-ID`), or URL (`canonical_url`) was already ingested (`duplicate.uuid`, `duplicate.record_count` records) and ask whether to `append`, `supersede_previous`, `replace_previous`, or skip.
 - `catalog`: the full untruncated Stage 1 tree:

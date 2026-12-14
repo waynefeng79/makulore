@@ -132,7 +132,13 @@ def prepare_ingestion(
             if stdin_content is not None:
                 doc = parse_stdin_url(target, stdin_content, title=title or "")
             else:
-                doc = fetch_web_url(target, cfg, provider=provider)
+                doc = fetch_web_url(
+                    target,
+                    cfg,
+                    provider=provider,
+                    staging_dir=staging_path,
+                    extract_attachments=extract_attachments,
+                )
         elif _is_outlook_target(target):
             exported_msg = export_current_outlook_email(staging_path)
             doc = parse_local_file(

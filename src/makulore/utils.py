@@ -244,6 +244,29 @@ def rewrite_asset_refs(md_text: str, uuid_map: Mapping[str, str]) -> str:
     return "".join(out)
 
 
+def remap_asset_refs(md_text: str, ref_map: Mapping[str, str | None]) -> str:
+    """Remap `![...](asset://<old_ref>)` outside fences (or drop when mapped to `None`)."""
+    if not md_text or not ref_map or "asset://" not in md_text:
+        return md_text
+
+    def _repl(match: re.Match[str]) -> str:
+        old_ref = match.group(2)
+        if old_ref not in ref_map:
+            return match.group(0)
+        new_ref = ref_map[old_ref]
+        if not new_ref:
+            return ""
+        return f"{match.group(1)}asset://{new_ref}{match.group(3)}"
+
+    out: list[str] = []
+    for line, outside in _iter_non_fenced_lines(md_text):
+        if outside and "asset://" in line:
+            out.append(ASSET_IMAGE_MD_RE.sub(_repl, line))
+        else:
+            out.append(line)
+    return "".join(out)
+
+
 def extract_local_image_uuids(md_text: str) -> list[str]:
     """Return ordered unique source UUIDs from `![...](/sources/<uuid>/raw)` outside fences."""
     if not md_text or "/sources/" not in md_text:
