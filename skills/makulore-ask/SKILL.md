@@ -29,10 +29,12 @@ Select **all** candidate `heading_ids` whose Title/Heading `path` or `bm25_hits`
 Call MCP tool `ask_retrieve(ask_id="<ask_id>", heading_ids=["<hid_1>", "<hid_2>"])` *(or CLI fallback: `makulore ask retrieve --ask-id "<ask_id>" --heading-id "<hid_1>" --heading-id "<hid_2>" --json`)*.
 
 Each returned record includes `uuid`, `title`, `heading`, `content_md`, `source_id`, `source_title`, and optional `locator`, `source_url`, `linked_titles`, and `matched_by`. Use `linked_titles` to follow cross-title references if needed, or inspect MCP `get_source` *(or `makulore sources show "<source_uuid>" --json`)* when deeper original-file context isn't summarized in the record.
+- **Inspect inline KB images only when visual detail matters:** If a retrieved record's text already answers the question, do **not** call `get_source_media` — just refer to `<server_url>/sources/<uuid>/raw` directly if helpful. Call MCP `get_source_media(source_uuids=["<uuid>"])` *(up to 5 images per call; CLI fallback: `makulore sources download "<source_uuid>" --out "<path>"`)* **only** when the record contains `![caption](/sources/<uuid>/raw)` and you need to read pixels inside the image (diagram topology, chart values, flow labels, screenshot details).
 
 ### Step 3: Synthesize Cited Answer & Save Trace
 1. Compose a concise, accurate answer grounded **strictly** in the retrieved `records`:
    - Cite each claim using **`<title>` > `<heading>`** (`<record_uuid_prefix>`, source: `<source_title>` + optional `locator`).
+   - Whenever you link a KB image in chat or in `ask_save_answer`, **always use the full server URL** `<server_url>/sources/<uuid>/raw` (using `server_url` from `ask_prepare`/`ask_retrieve` or `url` from `get_source_media`). Never emit bare relative `/sources/<uuid>/raw` paths (which do not open outside the Makulore web UI) and never cite local ephemeral tool-cache file paths.
    - If the KB lacks an answer or two records contain conflicting facts, state that explicitly instead of guessing.
 2. Persist the final answer and cited record UUIDs on the trace before replying:
    - Call MCP tool `ask_save_answer(ask_id="<ask_id>", answer_md="<final markdown answer>", cited_record_uuids=["<rec_uuid_1>", "<rec_uuid_2>"])`

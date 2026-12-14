@@ -341,6 +341,43 @@ class MakuloreClient:
             raise MakuloreAPIError(0, str(exc)) from exc
         return dest_path
 
+    def fetch_source_bytes(
+        self,
+        source_uuid: str,
+        *,
+        max_bytes: int = 100 * 1024 * 1024,
+    ) -> tuple[bytes, str]:
+        encoded = self._encode_single_id(source_uuid, "source UUID")
+        chunks: list[bytes] = []
+        total = 0
+        ctype = ""
+        try:
+            with self._client.stream("GET", f"/api/v1/sources/{encoded}/raw") as resp:
+                if resp.status_code >= 400:
+                    resp.read()
+                    self._raise_for_response(resp)
+                ctype = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+                raw_len = (resp.headers.get("content-length") or "").strip()
+                if raw_len:
+                    try:
+                        if int(raw_len) > max_bytes:
+                            raise ValueError(
+                                f"Source {source_uuid} exceeds maximum allowed size of {max_bytes} bytes"
+                            )
+                    except ValueError as len_exc:
+                        if "exceeds maximum allowed size" in str(len_exc):
+                            raise
+                for chunk in resp.iter_bytes(65536):
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError(
+                            f"Source {source_uuid} exceeds maximum allowed size of {max_bytes} bytes"
+                        )
+                    chunks.append(chunk)
+        except httpx.HTTPError as exc:
+            raise MakuloreAPIError(0, str(exc)) from exc
+        return b"".join(chunks), ctype
+
     def validate_plan(self, plan: IngestionPlan) -> ValidationReport:
         return self._request_model(
             "POST", "/api/v1/ingest/validate", ValidationReport, json=plan.model_dump()

@@ -556,9 +556,12 @@ def prepare_and_maybe_retrieve_ask(
         decision_client=decision_client,
     )
 
+    server_url = (getattr(client, "server_url", "") or active_cfg.server_url).rstrip("/")
     prep = client.ask_prepare(question, record_hit_quota=record_hit_quota)
     if not prep.titles:
-        return prep.to_compact_dict()
+        out = prep.to_compact_dict()
+        out["server_url"] = server_url
+        return out
 
     try:
         with resolve_decision_client(
@@ -567,7 +570,9 @@ def prepare_and_maybe_retrieve_ask(
             decision_client=decision_client,
         ) as dc:
             if dc is None:
-                return prep.to_compact_dict()
+                out = prep.to_compact_dict()
+                out["server_url"] = server_url
+                return out
             triage = triage_ask_headings(
                 dc,
                 question,
@@ -579,12 +584,14 @@ def prepare_and_maybe_retrieve_ask(
         if use_decision_model is True:
             raise
         out = prep.to_compact_dict()
+        out["server_url"] = server_url
         out["auto_retrieved"] = False
         out["decision_triage_error"] = str(exc)
         return out
 
     if not triage.selected_headings:
         out = prep.to_compact_dict()
+        out["server_url"] = server_url
         out["auto_retrieved"] = False
         out["decision_triage"] = triage.model_dump()
         return out
@@ -597,6 +604,7 @@ def prepare_and_maybe_retrieve_ask(
     compact_ret = ret.to_compact_dict()
     return {
         "ask_id": prep.ask_id,
+        "server_url": server_url,
         "auto_retrieved": True,
         "decision_triage": triage.model_dump(),
         "total_matching_records": compact_ret["total_matching_records"],

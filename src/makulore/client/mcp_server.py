@@ -38,7 +38,13 @@ from makulore.models import (
     TitleStatus,
     TitleUpdate,
 )
-from makulore.parsers.media import SUPPORTED_IMAGE_EXTENSIONS, encode_image_for_mcp
+from makulore.parsers.media import (
+    IMAGE_EXT_BY_MIME,
+    MAX_IMAGE_FILE_BYTES,
+    SUPPORTED_IMAGE_EXTENSIONS,
+    encode_image_bytes_for_mcp,
+    encode_image_for_mcp,
+)
 
 mcp = MCPServer("makulore")
 
@@ -430,6 +436,58 @@ def get_source(source_uuid: str) -> dict[str, Any]:
 
 @mcp.tool()
 @_mcp_error_boundary
+def get_source_media(source_uuids: list[str]) -> list[TextContent | ImageContent]:
+    """Fetch stored image Sources from the Makulore server for multimodal inspection during Q&A or review (max 5 images per call)."""
+    clean_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for raw_uid in source_uuids:
+        uid = raw_uid.strip()
+        if uid and uid not in seen_ids:
+            seen_ids.add(uid)
+            clean_ids.append(uid)
+    if not clean_ids:
+        raise ValueError("Provide at least one source_uuid in source_uuids.")
+    max_per_call = 5
+    if len(clean_ids) > max_per_call:
+        raise ValueError(f"Request at most {max_per_call} images per get_source_media call")
+
+    out: list[TextContent | ImageContent] = []
+    with _tool_client() as client:
+        srv_url = (getattr(client, "server_url", "") or ClientConfig.load().server_url).rstrip("/")
+        for uid in clean_ids:
+            src = client.get_source(uid)
+            mime_base = (src.mime_type or "").split(";", 1)[0].strip().lower()
+            ext = Path(src.original_filename or "").suffix.lower()
+            if src.source_type != "file" or (
+                mime_base not in IMAGE_EXT_BY_MIME and ext not in SUPPORTED_IMAGE_EXTENSIONS
+            ):
+                raise ValueError(
+                    f"Source {src.uuid} ({src.original_filename or src.title}) is not an image source."
+                )
+            raw_bytes, _ = client.fetch_source_bytes(src.uuid, max_bytes=MAX_IMAGE_FILE_BYTES)
+            img_bytes, mime, w, h = encode_image_bytes_for_mcp(
+                raw_bytes, filename=src.original_filename or src.uuid
+            )
+            b64 = base64.b64encode(img_bytes).decode("ascii")
+            loc = str((src.metadata or {}).get("locator") or "").strip()
+            loc_note = f" | locator={loc}" if loc else ""
+            out.append(
+                TextContent(
+                    type="text",
+                    text=(
+                        f"source_uuid={src.uuid} | title={src.title} "
+                        f"| size={w}x{h} | url={srv_url}/sources/{src.uuid}/raw{loc_note}"
+                    ),
+                )
+            )
+            out.append(
+                ImageContent.model_validate({"type": "image", "data": b64, "mimeType": mime})
+            )
+    return out
+
+
+@mcp.tool()
+@_mcp_error_boundary
 def create_title(
     name: str,
     folder_path: str = "",
@@ -528,13 +586,17 @@ def ask_retrieve(
 ) -> dict[str, Any]:
     """Step 2 of makulore ask: fetch compact active records under selected heading_ids (subtree-expanded), title_refs, and/or grounded PRF queries."""
     with _tool_client() as client:
-        return client.ask_retrieve(
+        payload = client.ask_retrieve(
             ask_id,
             heading_ids=heading_ids,
             title_refs=title_refs,
             queries=queries,
             record_quota=record_quota,
         ).to_compact_dict()
+        payload["server_url"] = (
+            getattr(client, "server_url", "") or ClientConfig.load().server_url
+        ).rstrip("/")
+        return payload
 
 
 @mcp.tool()

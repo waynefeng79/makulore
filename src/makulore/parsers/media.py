@@ -236,16 +236,27 @@ def stage_embedded_image(
     )
 
 
-def encode_image_for_mcp(path: Path, *, max_dim: int = MAX_MCP_IMAGE_DIM) -> tuple[bytes, str, int, int]:
-    """Load an image file safely in one decode pass for MCP `ImageContent`, downscaling if needed."""
-    raw = _read_bounded_image_bytes(path)
+def encode_image_bytes_for_mcp(
+    raw: bytes,
+    *,
+    filename: str = "image",
+    max_dim: int = MAX_MCP_IMAGE_DIM,
+) -> tuple[bytes, str, int, int]:
+    """Validate and encode image bytes in one decode pass for MCP `ImageContent`, downscaling if needed."""
+    if not raw:
+        raise ValueError(f"Empty image data for {filename!r}")
+    if len(raw) > MAX_IMAGE_FILE_BYTES:
+        raise ValueError(
+            f"Image {filename!r} exceeds maximum allowed size of "
+            f"{MAX_IMAGE_FILE_BYTES // (1024 * 1024)} MiB"
+        )
     try:
         with Image.open(io.BytesIO(raw)) as opened:
             fmt = (opened.format or "").upper()
             if fmt not in IMAGE_EXT_BY_FORMAT:
-                raise ValueError(f"Unsupported image format {fmt or 'unknown'!r} for {path.name!r}")
+                raise ValueError(f"Unsupported image format {fmt or 'unknown'!r} for {filename!r}")
             raw_w, raw_h = opened.size
-            _check_pixel_budget(raw_w, raw_h, path.name)
+            _check_pixel_budget(raw_w, raw_h, filename)
             opened.load()
             width, height = _effective_dimensions(opened)
             if max(width, height) <= max_dim:
@@ -256,4 +267,10 @@ def encode_image_for_mcp(path: Path, *, max_dim: int = MAX_MCP_IMAGE_DIM) -> tup
     except ValueError:
         raise
     except (Image.DecompressionBombError, UnidentifiedImageError, OSError) as exc:
-        raise ValueError(f"Invalid or unsafe image {path.name!r}: {exc}") from exc
+        raise ValueError(f"Invalid or unsafe image {filename!r}: {exc}") from exc
+
+
+def encode_image_for_mcp(path: Path, *, max_dim: int = MAX_MCP_IMAGE_DIM) -> tuple[bytes, str, int, int]:
+    """Load an image file safely in one decode pass for MCP `ImageContent`, downscaling if needed."""
+    raw = _read_bounded_image_bytes(path)
+    return encode_image_bytes_for_mcp(raw, filename=path.name, max_dim=max_dim)

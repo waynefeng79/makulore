@@ -96,4 +96,4 @@ When checking prior art or looking up specific items during ingestion *(for mult
 - Ingestion: `prepare_ingestion_tool`, `get_ingestion_chunks`, `get_ingestion_media`, `get_headings`, `validate_ingestion_plan`, `commit_ingestion_plan`
 - Folders, Titles & Records: `list_folders`, `set_folder_prompt`, `list_titles`, `get_titles`, `create_title`, `update_title`, `update_record`
 - Heading-First Q&A & Lint (`makulore-ask`, `makulore-lint`): `ask_prepare`, `ask_retrieve`, `ask_save_answer`, `ask_set_feedback`, `lint_kb`
-- Search & Sources: `search_kb`, `get_source`
+- Search & Sources: `search_kb`, `get_source`, `get_source_media`

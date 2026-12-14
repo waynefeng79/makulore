@@ -1279,6 +1279,7 @@ def ask_retrieve_cmd(
 ) -> None:
     """Step 2: retrieve active records under candidate headings/titles and log Step 2 to the trace."""
     with _api_client() as client:
+        server_url = (getattr(client, "server_url", "") or ClientConfig.load().server_url).rstrip("/")
         res = client.ask_retrieve(
             ask_id,
             heading_ids=heading_id or [],
@@ -1287,7 +1288,9 @@ def ask_retrieve_cmd(
             record_quota=record_quota,
         )
     if json_out:
-        _safe_echo(json.dumps(res.to_compact_dict(), ensure_ascii=False, separators=(",", ":")))
+        payload = res.to_compact_dict()
+        payload["server_url"] = server_url
+        _safe_echo(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
         return
 
     console.print(

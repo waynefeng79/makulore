@@ -3472,3 +3472,102 @@ def test_email_with_inline_image_and_pdf_figure_ingest_mcp_and_commit(tmp_path: 
     orphan_rep = api_client.lint_kb(checks=["orphan_source"])
     assert all(iss.source_uuid not in uploaded_ids for iss in orphan_rep.issues)
     api_client.close()
+
+
+def test_ask_and_get_source_media_mcp(tmp_path: Path, monkeypatch) -> None:
+    """Verify makulore-ask retrieves image URLs and `get_source_media` fetches/downscales KB images."""
+    from PIL import Image
+
+    from makulore.client import mcp_server as mcp_mod
+    from makulore.client.ingest import build_plan_from_template, commit_plan, prepare_ingestion
+    from makulore.config import ClientConfig
+    from makulore.models import IngestionPlanEntry
+
+    cfg = ServerConfig(
+        data_dir=tmp_path / "data",
+        auth_mode="token",
+        admin_user="admin",
+        admin_password="pw",
+        admin_token="mk_ask_media",
+    )
+    app = create_app(cfg)
+    tc = TestClient(app)
+    hdr = {"Authorization": "Bearer mk_ask_media"}
+    tc.put("/api/v1/folders", headers=hdr, json={"path": "eng", "description": "Engineering"})
+    tc.post("/api/v1/titles", headers=hdr, json={"folder_path": "eng", "name": "Diagrams"})
+    tc.close()
+
+    def _ask_sync_client():
+        return MakuloreClient(
+            "http://testserver",
+            token="mk_ask_media",
+            transport=_TestClientTransport(app),
+        )
+
+    monkeypatch.setattr(mcp_mod, "get_client", _ask_sync_client)
+    api_client = _ask_sync_client()
+    client_cfg = ClientConfig(
+        server_url="http://testserver",
+        token="mk_ask_media",
+        user_name="admin",
+        decision_provider="none",
+        temp_dir=str(tmp_path / "prep_ask_media"),
+    )
+
+    big_png = tmp_path / "topology.png"
+    Image.new("RGB", (2000, 1000), color=(35, 115, 205)).save(big_png, format="PNG")
+    prep = prepare_ingestion(
+        api_client, str(big_png), client_config=client_cfg, use_decision_model=False
+    )
+    plan = build_plan_from_template(
+        Path(prep.plan_template_path or ""),
+        [
+            IngestionPlanEntry(
+                title_ref="eng/diagrams",
+                heading_path=["Topology"],
+                content_md="**Topology Diagram**\n\nIngress flows to API pods.\n\n![Topology Diagram](asset://primary)",
+            )
+        ],
+    )
+    res = commit_plan(
+        api_client,
+        plan=plan,
+        yes=True,
+        quiet=True,
+        cleanup_dir=Path(prep.staging_dir or ""),
+        client_config=client_cfg,
+    )
+    assert res is not None
+    img_uuid = res.primary_source_uuid
+
+    note_md = tmp_path / "note.md"
+    note_md.write_text("# Note\n\nPlain text note.", encoding="utf-8")
+    md_src = api_client.upload_source(note_md, title="Plain Note")
+
+    # 1. ask_prepare -> ask_retrieve returns record containing `/sources/<img_uuid>/raw` and `server_url`
+    ask_prep = mcp_mod.ask_prepare("What does the topology diagram show?", use_decision_model=False)
+    assert ask_prep["server_url"] == "http://testserver"
+    hid = ask_prep["titles"][0]["headings"][0]["id"]
+    ask_ret = mcp_mod.ask_retrieve(ask_prep["ask_id"], heading_ids=[hid])
+    assert ask_ret["server_url"] == "http://testserver"
+    rec_md = ask_ret["records"][0]["content_md"]
+    assert f"![Topology Diagram](/sources/{img_uuid}/raw)" in rec_md
+
+    # 2. get_source_media fetches stored KB image, deduplicates input IDs, and downscales >1600px to 1600x800
+    media = mcp_mod.get_source_media([img_uuid, img_uuid])
+    assert len(media) == 2
+    assert f"source_uuid={img_uuid}" in media[0].text
+    assert f"url=http://testserver/sources/{img_uuid}/raw" in media[0].text
+    assert "size=1600x800" in media[0].text
+    assert media[1].type == "image" and media[1].mime_type == "image/png"
+
+    # 3. Error guards: empty list, >5 UUIDs, non-image source, and fetch byte limit
+    with pytest.raises(mcp_mod.ToolError, match="at least one"):
+        mcp_mod.get_source_media([])
+    with pytest.raises(mcp_mod.ToolError, match="at most 5"):
+        mcp_mod.get_source_media([f"00000000-0000-0000-0000-00000000000{i}" for i in range(6)])
+    with pytest.raises(mcp_mod.ToolError, match="not an image"):
+        mcp_mod.get_source_media([md_src.uuid])
+    with pytest.raises(ValueError, match="exceeds maximum allowed size"):
+        api_client.fetch_source_bytes(img_uuid, max_bytes=10)
+    api_client.close()
