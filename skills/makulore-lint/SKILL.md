@@ -1,6 +1,6 @@
 ---
 name: makulore-lint
-description: Audit and maintain the health of the Makulore knowledge base using deterministic Tier 1 checks (`lint_kb` / `makulore lint`) plus targeted LLM semantic inspection for contradictions, duplicates, missing wiki links, taxonomy cleanup, and Q&A knowledge gaps, applying fixes after human confirmation (or automatically when the user explicitly requests hands-free auto-apply).
+description: Audit and maintain the health of the Makulore knowledge base using deterministic Tier 1 checks (`lint_kb` / `makulore lint`) plus proactive Tier 2 LLM semantic inspection for contradictions, semantic duplicates, misfiled records, missing wiki links, taxonomy cleanup, and Q&A knowledge gaps, applying fixes after human confirmation (or automatically when the user explicitly requests hands-free auto-apply).
 ---
 
 # Makulore Knowledge Base Lint & Curation Workflow
@@ -20,23 +20,27 @@ Inspect `counts_by_severity`, `counts_by_code`, `thresholds`, and `issues`. Comm
 - **Records & Sources:** `dangling_superseded`, `near_duplicate_records`, `orphan_source`, `stale_record`
 - **Q&A Gaps (admin):** `ask_knowledge_gap`
 
-### Step 2: Targeted Tier 2 Semantic Inspection
-Do **NOT** scan the entire KB if `lint_kb` already pinpoints issues. Load **only** the affected Titles or Headings (or all headings of a single user-specified Title/folder):
-- MCP: `get_headings(heading_ids=[...], title_refs=[...])` or `get_titles(refs=[...], include_inactive=True)` (plus `list_titles(include_archived=True)` when checking routing descriptions or cross-title links).
-- *(CLI fallback: `makulore headings get --title <ref> --json` / `makulore titles get <ref> --json`)*
+### Step 2: Proactive Tier 2 Semantic Inspection
+Tier 1 (`lint_kb`) only catches deterministic structural, lexical-similarity, and staleness signals — it **cannot** catch pure semantic contradictions between fresh records, paraphrased duplicates, or records filed under the wrong Title/Heading. **Always run Tier 2 semantic inspection beyond Tier 1 hits:**
+
+First call `list_titles(include_archived=True)` *(or CLI `makulore titles list --include-archived --json`)* to inspect all Titles in scope, their `record_count` (`recs`), `updated_at`, and routing descriptions:
+- **Scoped lint (`folder` / `title` specified) or small/medium KB (<= ~30 active Titles or <= ~300 active records):** Batch-load **all** active Titles in scope via `get_titles(refs=[...])` *(5–10 Titles per batch; or `get_headings` when targeting specific multi-record headings)* — even when Tier 1 returned zero warnings on those Titles.
+- **Large KB:** Cover Tier 2 systematically without exhausting context by inspecting: (a) all Tier 1 flagged Titles/Headings, (b) multi-record headings (`recs >= 2`) and recently updated Titles (`updated_at`) where new facts are most likely to conflict with older ones, and (c) linked / same-folder Title clusters. Note which folders remain unaudited so the user can follow up folder-by-folder (`folder="<name>"`).
+- *(CLI fallback: `makulore titles get <ref> --json` / `makulore headings get --title <ref> --json`)*
 
 Check for:
-1. **Contradictions & Stale Facts:** Compare active records under the same heading (or across `linked_titles`). Flag conflicting numbers, versions, dates, or policies — check `stale_record` hits and underlying `get_source(source_uuid=...)` when unsure which source is authoritative.
-2. **Near-Duplicates & Redundant Facts:** Inspect `near_duplicate_records` pairs; decide whether one supersedes/merges cleanly into the other (`status="superseded", superseded_by_uuid=...`) or if both carry distinct facts worth keeping.
-3. **Missing or Broken Wiki Links:** Verify `unlinked_title_mention` candidates (ignore incidental word matches) and `archived_target_link` hits; propose adding or removing entries via `linked_title_ids` (check `get_titles(..., include_inactive=True)` first so any preserved archived links are handled intentionally, since passing `linked_title_ids` replaces **all** links on that record!).
+1. **Contradictions & Stale Facts (Intra-Heading & Cross-Title):** Compare active records within each multi-record heading AND across `linked_titles` / same-folder Titles. Flag conflicting numbers, versions, dates, owners, or policies — inspect `stale_record` hits and underlying `get_source(source_uuid=...)` / `get_source_media(source_uuids=[...])` when unsure which source is authoritative.
+2. **Near-Duplicates, Paraphrased Duplicates & Misfiled Records:** Inspect both Tier 1 `near_duplicate_records` pairs and semantically overlapping records written with different wording (`get_titles`); decide whether one supersedes/merges cleanly into the other (`status="superseded", superseded_by_uuid=...`), belongs in a different Title/Heading, or carries distinct facts worth keeping.
+3. **Missing or Broken Wiki Links:** Verify `unlinked_title_mention` candidates (ignore incidental word matches), spot implicit cross-title references discovered while reading records, and fix `archived_target_link` hits; propose adding or removing entries via `linked_title_ids` (check `get_titles(..., include_inactive=True)` first so any preserved archived links are handled intentionally, since passing `linked_title_ids` replaces **all** links on that record!).
 4. **Taxonomy & Headings:** For `missing_title_description`, draft a concise 1–2 sentence routing description from the Title's records (`admin` only for `update_title`). For `bloated_heading` / `deep_heading`, propose splitting or reorganizing headings.
 5. **Q&A Knowledge Gaps (admin):** Group `ask_knowledge_gap` issues into concrete missing topics/documents the team should ingest next.
 
 ### Step 3: Present Numbered Fix Plan for Confirmation
 Present a clear grouped summary to the user:
-1. **Tier 1 & Tier 2 Findings** (ordered by impact: contradictions/dangling records first, then duplicates/archived links, then missing links/descriptions/gaps).
-2. **Numbered Proposed Changes** (e.g. `#1 Supersede record a1b2c3d4 by e5f67890`, `#2 Link record 11223344 -> eng/auth-service`, `#3 Update description on eng/payments`), plus non-automated recommendations (e.g. sources to ingest for `ask_knowledge_gap`, or deleting unused `orphan_source`s in Web UI).
-3. Ask the user to approve all or specific numbers (e.g. `apply 1, 2` or edits).
+1. **Semantic Audit Coverage** (e.g. `Inspected 18/18 active Titles across all folders`, or exact folders covered / remaining on large KBs).
+2. **Tier 1 & Tier 2 Findings** (ordered by impact: contradictions/dangling records first, then duplicates/archived links, then missing links/descriptions/gaps).
+3. **Numbered Proposed Changes** (e.g. `#1 Supersede record a1b2c3d4 by e5f67890`, `#2 Link record 11223344 -> eng/auth-service`, `#3 Update description on eng/payments`), plus non-automated recommendations (e.g. sources to ingest for `ask_knowledge_gap`, or deleting unused `orphan_source`s in Web UI).
+4. Ask the user to approve all or specific numbers (e.g. `apply 1, 2` or edits).
 
 ### Step 4: Apply Approved Fixes
 Execute **only** the approved fixes (or the validated fix plan if the user explicitly requested hands-free auto-apply):
