@@ -3571,3 +3571,111 @@ def test_ask_and_get_source_media_mcp(tmp_path: Path, monkeypatch) -> None:
     with pytest.raises(ValueError, match="exceeds maximum allowed size"):
         api_client.fetch_source_bytes(img_uuid, max_bytes=10)
     api_client.close()
+
+
+def test_custom_ca_cert_config_client_and_mcp_rotation(tmp_path: Path, monkeypatch) -> None:
+    """Verify `--ca-cert`, `MAKULORE_CA_CERT`, SSLContext wiring, MCP rotation, and invalid cert rejection."""
+    import os
+    import shutil
+    import ssl
+    import time
+
+    import certifi
+
+    from makulore.client import mcp_server as mcp_mod
+    from makulore.config import ClientConfig
+
+    cfg_path = tmp_path / "client_config.toml"
+    monkeypatch.setenv("MAKULORE_CONFIG_PATH", str(cfg_path))
+    for var in ("MAKULORE_SERVER_URL", "MAKULORE_TOKEN", "MAKULORE_USER", "MAKULORE_CA_CERT"):
+        monkeypatch.delenv(var, raising=False)
+
+    certs_dir = tmp_path / "certs"
+    certs_dir.mkdir()
+    ca_file = certs_dir / "caddy-root.crt"
+    shutil.copyfile(certifi.where(), ca_file)
+
+    runner = CliRunner()
+    monkeypatch.chdir(tmp_path)
+    try:
+        # 1. Relative `--ca-cert` is validated and persisted as an absolute path
+        res_set = runner.invoke(
+            cli_mod.app,
+            ["config", "set", "--server", "https://10.0.0.5", "--ca-cert", r".\certs\caddy-root.crt"],
+        )
+        assert res_set.exit_code == 0, res_set.output
+
+        loaded = ClientConfig.load()
+        assert loaded.server_url == "https://10.0.0.5"
+        assert loaded.ca_cert == str(ca_file.resolve())
+        assert loaded.resolved_ca_cert() == ca_file.resolve()
+
+        res_show = runner.invoke(cli_mod.app, ["config", "show"])
+        assert res_show.exit_code == 0, res_show.output
+        assert str(ca_file.resolve()) in json.loads(res_show.output)["ca_cert"]
+
+        # 2. MakuloreClient.from_config wires an SSLContext trusting the CA file
+        with MakuloreClient.from_config(loaded) as client:
+            assert client.ca_cert == str(ca_file.resolve())
+            pool_ctx = client._client._transport._pool._ssl_context
+            assert isinstance(pool_ctx, ssl.SSLContext)
+            assert pool_ctx.cert_store_stats()["x509_ca"] >= 1
+
+        # 3. MCP shared client rotates when CA cert path or cert file mtime changes
+        mcp_mod._close_shared_client()
+        client_one = mcp_mod.get_client()
+        assert client_one.ca_cert == str(ca_file.resolve())
+        assert mcp_mod.get_client() is client_one
+
+        ca_file2 = certs_dir / "caddy-root-v2.crt"
+        shutil.copyfile(certifi.where(), ca_file2)
+        monkeypatch.setenv("MAKULORE_CA_CERT", str(ca_file2))
+        assert ClientConfig.load().resolved_ca_cert() == ca_file2.resolve()
+        client_two = mcp_mod.get_client()
+        assert client_two is not client_one
+        assert client_two.ca_cert == str(ca_file2.resolve())
+
+        # Touch/rewrite ca_file2 with a newer mtime -> rotates in place too
+        cur_mtime = ca_file2.stat().st_mtime_ns
+        time.sleep(0.01)
+        ca_file2.write_bytes(ca_file2.read_bytes())
+        if ca_file2.stat().st_mtime_ns == cur_mtime:
+            os.utime(ca_file2, ns=(cur_mtime, cur_mtime + 1_000_000))
+        client_three = mcp_mod.get_client()
+        assert client_three is not client_two
+
+        # 4. Reset `--ca-cert ""` clears config.toml
+        monkeypatch.delenv("MAKULORE_CA_CERT", raising=False)
+        res_clear = runner.invoke(cli_mod.app, ["config", "set", "--ca-cert", ""])
+        assert res_clear.exit_code == 0, res_clear.output
+        assert ClientConfig.load().ca_cert == ""
+        with MakuloreClient.from_config() as reset_client:
+            assert reset_client.ca_cert == ""
+
+        # 5. Missing and corrupt non-PEM CA files are rejected cleanly without clobbering config
+        res_valid = runner.invoke(
+            cli_mod.app,
+            ["config", "set", "--ca-cert", str(ca_file)],
+        )
+        assert res_valid.exit_code == 0
+
+        res_missing = runner.invoke(
+            cli_mod.app,
+            ["config", "set", "--ca-cert", str(certs_dir / "missing.crt")],
+        )
+        assert res_missing.exit_code == 1
+        assert "not found" in res_missing.output.lower()
+        assert ClientConfig.load().ca_cert == str(ca_file.resolve())
+
+        bad_pem = certs_dir / "bad.crt"
+        bad_pem.write_text("not a pem certificate", encoding="utf-8")
+        res_bad = runner.invoke(cli_mod.app, ["config", "set", "--ca-cert", str(bad_pem)])
+        assert res_bad.exit_code == 1
+        assert ClientConfig.load().ca_cert == str(ca_file.resolve())
+
+        with pytest.raises(ValueError, match="not found"):
+            MakuloreClient("https://10.0.0.5", ca_cert=certs_dir / "missing.crt")
+        with pytest.raises(ValueError, match="Invalid CA certificate"):
+            MakuloreClient("https://10.0.0.5", ca_cert=bad_pem)
+    finally:
+        mcp_mod._close_shared_client()

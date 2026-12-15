@@ -48,12 +48,19 @@ Each engineer installs `makulore` on `PATH`, points it at the localhost or team 
    uv tool install -e /path/to/makulore
    uv tool update-shell
    ```
-2. **Configure server URL & token** (saved to `~/.makulore/config.toml`, or override via `MAKULORE_SERVER_URL` and `MAKULORE_TOKEN` env vars):
+2. **Configure server URL & token** (saved to `~/.makulore/config.toml`, or override via `MAKULORE_SERVER_URL`, `MAKULORE_TOKEN`, and `MAKULORE_CA_CERT` env vars):
    ```bash
    makulore config set --server https://kb.example.com --token "<your-token>"
+   # Or for internal HTTPS CAs (e.g., Caddy `tls internal`):
+   makulore config set --server https://10.0.0.5 --token "<your-token>" --ca-cert ./certs/caddy-root.crt
    # Or for localhost trusted mode:
    makulore config set --server http://127.0.0.1:8000 --user "<your-name>"
    ```
+   **Windows browser access with an internal CA:** To avoid certificate warnings in Chrome/Edge when opening the Web UI over HTTPS with Caddy `tls internal`, install the root certificate into your Windows Current User Trusted Root store and restart the browser:
+   ```powershell
+   Import-Certificate -FilePath .\certs\caddy-root.crt -CertStoreLocation Cert:\CurrentUser\Root
+   ```
+   *(Or double-click `caddy-root.crt` -> **Install Certificate...** -> **Current User** -> **Place all certificates in the following store** -> **Trusted Root Certification Authorities**. For Firefox, either enable `security.enterprise_roots.enabled = true` in `about:config` or import `caddy-root.crt` in Settings -> Certificates -> Authorities.)*
 3. **Install the coding-agent skills** (`makulore-ingest`, `makulore-ask`, and `makulore-lint`; supports Antigravity, Claude Code, GitHub Copilot, Codex, and Cursor):
    ```bash
    makulore skill install

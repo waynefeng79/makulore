@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import ssl
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, TypeVar
@@ -12,7 +13,7 @@ import httpx
 from pydantic import BaseModel
 from pydantic import ValidationError as PydanticValidationError
 
-from makulore.config import ClientConfig
+from makulore.config import ClientConfig, build_ca_ssl_context
 from makulore.models import (
     AskFeedback,
     AskPrepareRequest,
@@ -71,12 +72,21 @@ class MakuloreClient:
         server_url: str = "http://127.0.0.1:8000",
         token: str = "",
         user_name: str = "",
+        ca_cert: str | Path | None = None,
         transport: httpx.BaseTransport | None = None,
         timeout: float = 30.0,
     ) -> None:
         self.server_url = server_url.rstrip("/")
         self.token = token
         self.user_name = user_name
+        raw_ca = str(ca_cert or "").strip()
+        verify: bool | ssl.SSLContext = True
+        if raw_ca:
+            ca_path = Path(raw_ca).expanduser().resolve()
+            self.ca_cert = str(ca_path)
+            verify = build_ca_ssl_context(ca_path)
+        else:
+            self.ca_cert = ""
         headers: dict[str, str] = {}
         if token:
             headers["Authorization"] = f"Bearer {token}"
@@ -85,6 +95,7 @@ class MakuloreClient:
         self._client = httpx.Client(
             base_url=self.server_url,
             headers=headers,
+            verify=verify,
             transport=transport,
             timeout=timeout,
         )
@@ -92,7 +103,12 @@ class MakuloreClient:
     @classmethod
     def from_config(cls, config: ClientConfig | None = None) -> MakuloreClient:
         cfg = config or ClientConfig.load()
-        return cls(server_url=cfg.server_url, token=cfg.token, user_name=cfg.user_name)
+        return cls(
+            server_url=cfg.server_url,
+            token=cfg.token,
+            user_name=cfg.user_name,
+            ca_cert=cfg.resolved_ca_cert(),
+        )
 
     def __enter__(self) -> MakuloreClient:
         return self

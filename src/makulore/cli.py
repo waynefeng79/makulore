@@ -25,7 +25,13 @@ from makulore.client.chunker import DEFAULT_MAX_CHUNK_CHARS, read_staged_chunks
 from makulore.client.decision_model import prepare_and_maybe_retrieve_ask
 from makulore.client.okf_export import export_okf_from_client
 from makulore.client.skill_install import install_skill, resolve_skill_names
-from makulore.config import ClientConfig, DecisionProvider, ServerConfig, find_skill_path
+from makulore.config import (
+    ClientConfig,
+    DecisionProvider,
+    ServerConfig,
+    build_ca_ssl_context,
+    find_skill_path,
+)
 from makulore.models import (
     AskFeedback,
     AskTraceUpdate,
@@ -353,8 +359,13 @@ def config_set(
         "--temp-dir",
         help="Custom parent directory for temporary ingestion staging folders (pass '' to reset to OS temp)",
     ),
+    ca_cert: str | None = typer.Option(
+        None,
+        "--ca-cert",
+        help="Path to a custom PEM CA certificate (e.g. Caddy internal root.crt) for HTTPS verification; pass '' to reset to system CAs",
+    ),
 ) -> None:
-    """Save server URL, API token, trusted username, decision model, or temp dir settings to config.toml."""
+    """Save server URL, API token, trusted username, CA cert, decision model, or temp dir settings to config.toml."""
     try:
         cfg = ClientConfig.load(include_env=False)
     except (tomllib.TOMLDecodeError, PydanticValidationError, OSError) as exc:
@@ -377,6 +388,17 @@ def config_set(
         cfg.decision_threshold = decision_threshold
     if temp_dir is not None:
         cfg.temp_dir = temp_dir.strip()
+    if ca_cert is not None:
+        cleaned_ca = ca_cert.strip()
+        if not cleaned_ca:
+            cfg.ca_cert = ""
+        else:
+            resolved_ca = Path(cleaned_ca).expanduser().resolve()
+            try:
+                build_ca_ssl_context(resolved_ca)
+            except ValueError as exc:
+                _fail(str(exc))
+            cfg.ca_cert = str(resolved_ca)
     try:
         saved_path = cfg.save()
     except OSError as exc:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import secrets
+import ssl
 import tempfile
 import time
 import tomllib
@@ -160,6 +161,17 @@ class ServerConfig(BaseModel):
         return cls.model_validate(data)
 
 
+def build_ca_ssl_context(ca_cert: str | Path) -> ssl.SSLContext:
+    """Validate a PEM CA certificate file and build an `ssl.SSLContext` for HTTPS verification."""
+    ca_path = Path(ca_cert).expanduser().resolve()
+    if not ca_path.is_file():
+        raise ValueError(f"CA certificate file not found: {ca_path}")
+    try:
+        return ssl.create_default_context(cafile=str(ca_path))
+    except (ssl.SSLError, OSError) as exc:
+        raise ValueError(f"Invalid CA certificate file {ca_path}: {exc}") from exc
+
+
 def default_client_config_path() -> Path:
     custom = os.environ.get("MAKULORE_CONFIG_PATH")
     if custom:
@@ -191,12 +203,19 @@ class ClientConfig(BaseModel):
     decision_threshold: float = Field(default=0.3, ge=0.05, le=0.99)
     decision_timeout: float = Field(default=30.0, ge=1.0, le=120.0)
     temp_dir: str = ""
+    ca_cert: str = ""
 
     def decision_enabled(self) -> bool:
         return self.decision_provider != "none" and bool(self.decision_api_key.strip())
 
     def resolved_temp_dir(self) -> Path | None:
         cleaned = self.temp_dir.strip()
+        if not cleaned:
+            return None
+        return Path(cleaned).expanduser().resolve()
+
+    def resolved_ca_cert(self) -> Path | None:
+        cleaned = self.ca_cert.strip()
         if not cleaned:
             return None
         return Path(cleaned).expanduser().resolve()
@@ -234,6 +253,7 @@ class ClientConfig(BaseModel):
                 "decision_base_url": os.environ.get("MAKULORE_DECISION_BASE_URL"),
                 "decision_api_key": os.environ.get("MAKULORE_DECISION_API_KEY"),
                 "temp_dir": (os.environ.get("MAKULORE_TEMP_DIR") or "").strip() or None,
+                "ca_cert": (os.environ.get("MAKULORE_CA_CERT") or "").strip() or None,
             }
             raw_dp = os.environ.get("MAKULORE_DECISION_PROVIDER", "").strip().lower()
             if raw_dp:

@@ -114,6 +114,18 @@ kb.example.com {
 }
 ```
 
+For private IPs or internal hostnames using Caddy's built-in internal CA:
+```caddyfile
+10.0.0.5 {
+    tls internal
+    reverse_proxy 127.0.0.1:8000
+}
+```
+Copy Caddy's root certificate (for example `/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt`) to each client workstation and point Makulore CLI/MCP at it:
+```bash
+makulore config set --server https://10.0.0.5 --token "mk_your_token" --ca-cert ./certs/caddy-root.crt
+```
+
 **Nginx:**
 ```nginx
 server {
@@ -292,6 +304,7 @@ export MAKULORE_TOKEN="mk_your_personal_token"
 | `MAKULORE_TOKEN` | `token` | Personal API bearer token (`token` auth mode). |
 | `MAKULORE_USER` | `user_name` | Engineer username sent via `X-Makulore-User` (`trusted` auth mode). |
 | `MAKULORE_CONFIG_PATH` | *(config file path)* | Custom path instead of `~/.makulore/config.toml`. |
+| `MAKULORE_CA_CERT` | `ca_cert` | Path to a custom PEM CA certificate (e.g. Caddy `tls internal` `root.crt`) trusted by Makulore CLI & MCP (also configurable via `makulore config set --ca-cert <path>`). |
 | `MAKULORE_TEMP_DIR` | `temp_dir` | Custom parent directory for temporary ingestion staging folders (`makulore_prep_*`) instead of the OS temp directory (also configurable via `makulore config set --temp-dir <path>`). |
 | `JIRA_URL`, `CONFLUENCE_URL` | `jira_url`, `confluence_url` | Origin safety guard (e.g. `https://jira.example.com`). Makulore only attaches auth headers when the target URL has the exact same scheme + host, preventing accidental token leakage to unrelated URLs. |
 | `JIRA_PERSONAL_TOKEN`, `CONFLUENCE_PERSONAL_TOKEN` | `jira_personal_token`, `confluence_personal_token` | Personal Access Token for self-hosted Jira/Confluence Data Center & Server (`Authorization: Bearer <token>`; no email needed). |

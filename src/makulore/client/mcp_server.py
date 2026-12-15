@@ -49,7 +49,7 @@ from makulore.parsers.media import (
 mcp = MCPServer("makulore")
 
 class _ClientSlot:
-    def __init__(self, client: MakuloreClient, key: tuple[str, str, str]) -> None:
+    def __init__(self, client: MakuloreClient, key: tuple[str, str, str, str]) -> None:
         self.client = client
         self.key = key
         self.refs = 0
@@ -63,7 +63,14 @@ _SHARED_SLOT: _ClientSlot | None = None
 def _get_or_rotate_slot(*, acquire_ref: bool = False) -> tuple[_ClientSlot, MakuloreClient | None]:
     global _SHARED_SLOT
     cfg = ClientConfig.load()
-    key = (cfg.server_url, cfg.token, cfg.user_name)
+    ca_path = cfg.resolved_ca_cert()
+    ca_key = ""
+    if ca_path is not None:
+        try:
+            ca_key = f"{ca_path}:{ca_path.stat().st_mtime_ns}"
+        except OSError:
+            ca_key = str(ca_path)
+    key = (cfg.server_url, cfg.token, cfg.user_name, ca_key)
     to_close: MakuloreClient | None = None
     with _CLIENT_LOCK:
         if _SHARED_SLOT is None or _SHARED_SLOT.key != key:
